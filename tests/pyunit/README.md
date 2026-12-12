@@ -8,8 +8,8 @@ not prove kernel capabilities or live OSPF convergence.
 The FRR configuration parser used by tests is local to this directory:
 [_frr_config_parser.py](_frr_config_parser.py).
 
-From the repository root, install the test dependencies declared by the
-repository's CI workflow into an isolated environment, then run:
+From the repository root, install `./image` plus `pytest` and `ciscoconfparse2`
+(not declared in `image/pyproject.toml`) into an isolated environment, then run:
 
 ```sh
 pytest -c image/pyproject.toml tests/pyunit/ -v

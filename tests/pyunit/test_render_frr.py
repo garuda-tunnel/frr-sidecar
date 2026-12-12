@@ -2,9 +2,9 @@
 
 Tests are written first (TDD). Run with:
     pytest tests/pyunit/test_render_frr.py -v
-from the frr-sidecar-internal/ directory.
+from the repository root.
 
-conftest.py adds frr-sidecar-internal/image/src/ to sys.path so garuda_frr
+conftest.py adds image/src/ to sys.path so garuda_frr
 is importable.
 """
 

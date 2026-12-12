@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "garuda-frr"
-version = "0.0.0"   # release-please owns chart version; package version stays 0.0.0
+version = "0.0.0"   # the release job owns the chart version; package version stays 0.0.0
 requires-python = ">=3.10"
 description = "Python CLI tools for the garuda-tunnel frr-sidecar container image."
 dependencies = [

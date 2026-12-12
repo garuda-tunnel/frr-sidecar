@@ -1,12 +1,13 @@
 {{/*
 frr-sidecar default container image.
 
-The tag on the line below is the frr-sidecar chart version and is bumped by
-release-please (extra-files generic updater, keyed off the inline annotation
-comment). Do not edit the tag by hand, and DO NOT split the image line: the
-semver tag and its trailing annotation comment MUST remain on one line, or the
-updater will silently stop bumping the tag.
+The tag on the line below is the frr-sidecar release version; the release job
+rewrites it, together with the Chart.yaml versions, through the marker comment.
+Do not edit the tag by hand, and DO NOT split the image line: the semver tag
+and the marker comment's opening MUST stay on one line (no space before it: the
+default image must render without trailing whitespace), or the release job fails.
 */}}
 {{- define "frr-sidecar.defaultImage" -}}
-ghcr.io/garuda-tunnel/garuda-frr-sidecar:0.3.3 {{/* x-release-please-version */}}
+ghcr.io/garuda-tunnel/garuda-frr-sidecar:0.3.4{{/* # x-release-version
+*/}}
 {{- end -}}

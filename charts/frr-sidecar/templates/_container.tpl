@@ -35,12 +35,12 @@ Capability set NET_ADMIN/NET_RAW/SYS_ADMIN matches the historical
 ospf_injector consumer.py contract; without SYS_ADMIN the FRR daemons
 fail cap_set_proc on startup.
 
-NOTE: do not split the image reference across lines — the release-please
-extra-files updater matches the entire "image: <ref>" as one token.
+NOTE: do not split the image reference across lines; the default image tag
+is rewritten by the release job from a marker in templates/_image.tpl.
 */}}
 {{- define "frr-sidecar.container" -}}
 {{- if and (and .ospf .ospf.transit_provider) (and .transit (gt (len (default (list) .transit.interfaces)) 0)) -}}
-{{- fail (printf "frr-sidecar: workload cannot be both transit provider (ospf.transit_provider=true) and transit consumer (transit.interfaces=%v) at the same time. See frr-sidecar-internal/charts/frr-sidecar/templates/_container.tpl." .transit.interfaces) -}}
+{{- fail (printf "frr-sidecar: workload cannot be both transit provider (ospf.transit_provider=true) and transit consumer (transit.interfaces=%v) at the same time. See charts/frr-sidecar/templates/_container.tpl." .transit.interfaces) -}}
 {{- end -}}
 {{- if .ospf -}}
 - name: frr-sidecar

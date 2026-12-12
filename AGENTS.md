@@ -24,7 +24,8 @@ This repo publishes:
 - A library Helm chart: `oci://ghcr.io/garuda-tunnel/charts/frr-sidecar`
 
 The chart `version` in `charts/frr-sidecar/Chart.yaml` MUST equal the git tag
-(`vX.Y.Z` ↔ `X.Y.Z`). release-please manages version bumps.
+(`vX.Y.Z` ↔ `X.Y.Z`). The release job bumps the lines marked `# x-release-version`
+(`Chart.yaml` and the default image tag in `templates/_image.tpl`) together; never edit them by hand.
 
 The image is injected by garuda's `MutatingAdmissionPolicy` (see platform rules above).
 The library chart remains published for backwards compatibility for existing consumers; it is no longer the primary consumption mechanism.

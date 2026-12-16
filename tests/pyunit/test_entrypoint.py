@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -296,3 +297,54 @@ def test_copy_daemons_if_present_noop_when_absent(tmp_path, monkeypatch):
 
     # /etc/frr/daemons must NOT have been written by us
     assert not dst.exists()
+
+
+# ---------------------------------------------------------------------------
+# 13. main() starts the gratuitous-ARP announcement after spawning FRR
+# ---------------------------------------------------------------------------
+
+
+def test_main_starts_garp_after_spawning_frr(tmp_path, monkeypatch):
+    """main() starts the alias announcement with the rendered config after FRR spawn.
+
+    FRR is what installs the alias, so the announcement must start after
+    docker-start is spawned and must see the config FRR was started with;
+    otherwise a recreated pod never corrects its node's stale MAC (garuda#213).
+    """
+    import garuda_frr.garp as garp
+
+    conf = "interface border\n  ip address 169.254.1.1/32\n!\n"
+    frr_dir = tmp_path / "frr"
+    frr_dir.mkdir()
+    events: list[object] = []
+    proc = MagicMock()
+    proc.wait.return_value = None
+    proc.returncode = 0
+
+    # Redirect /etc/frr into tmp_path (the config writer and main() both use it),
+    # and fake every other boundary main() touches.
+    real_path = Path
+    monkeypatch.setattr(
+        "garuda_frr.entrypoint.Path",
+        lambda path: frr_dir / str(path).removeprefix("/etc/frr").lstrip("/")
+        if str(path) == "/etc/frr" or str(path).startswith("/etc/frr/")
+        else real_path(path),
+    )
+    monkeypatch.setattr("garuda_frr.entrypoint.render.render_all_from_env", lambda: conf)
+    monkeypatch.setattr(
+        "garuda_frr.entrypoint.get_backbone_ip", lambda iface="backbone": "192.0.2.1"
+    )
+    monkeypatch.setattr("garuda_frr.entrypoint.copy_vtysh_conf_if_present", lambda: None)
+    monkeypatch.setattr("garuda_frr.entrypoint.copy_daemons_if_present", lambda: None)
+    monkeypatch.setattr("garuda_frr.entrypoint.validate_frr_conf", lambda: None)
+    monkeypatch.setattr(
+        ProcessSupervisor, "spawn", lambda self, name, argv: events.append(name) or proc
+    )
+    monkeypatch.setattr(garp, "start", lambda config: events.append(("garp", config)))
+    # main() installs SIGTERM/SIGINT handlers; keep them out of the pytest process.
+    monkeypatch.setattr("garuda_frr.entrypoint.signal.signal", lambda *a: None)
+
+    with pytest.raises(SystemExit):
+        main([])
+
+    assert events == ["vty_bridge", "docker-start", ("garp", conf)]

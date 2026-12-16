@@ -6,9 +6,11 @@ Replaces the legacy bash entrypoint.sh. Responsibilities:
   3. Validate via `vtysh -CC` subprocess.
   4. Spawn transit_watcher and vty_bridge as managed child processes (Popen).
   5. Run FRR daemon supervisor (`/usr/lib/frr/docker-start`) as a managed child.
-  6. Install SIGTERM/SIGINT handlers that terminate children in deterministic order
+  6. Announce the addresses FRR installs with gratuitous ARP (garuda_frr.garp,
+     background thread) so a recreated pod's neighbours drop the old MAC.
+  7. Install SIGTERM/SIGINT handlers that terminate children in deterministic order
      (transit_watcher, vty_bridge, watchfrr) and wait for clean exit.
-  7. Exit with watchfrr's exit code.
+  8. Exit with watchfrr's exit code.
 
 Why Python (vs the previous bash entrypoint.sh):
   - bash trap discarded by `exec`; replacing with `& wait $!` worked but is fragile.
@@ -29,7 +31,7 @@ from pathlib import Path
 
 import click
 
-from garuda_frr import render
+from garuda_frr import garp, render
 
 
 def get_backbone_ip(iface: str = "backbone") -> str:
@@ -183,6 +185,10 @@ def main(skip_render: bool, validate_only: bool) -> None:
         supervisor.spawn("transit_watcher", ["garuda-transit-watcher"])
     supervisor.spawn("vty_bridge", ["garuda-vty-bridge"])
     docker_start = supervisor.spawn("docker-start", ["/usr/lib/frr/docker-start"])
+
+    # The addresses in frr.conf (border alias) are installed by zebra after it
+    # starts; announcing them before that is a no-op, so the thread polls first.
+    garp.start(Path("/etc/frr/frr.conf").read_text())
 
     # Stage 5: Wait for docker-start (watchfrr supervises FRR daemons).
     # Other children should outlive only as long as docker-start does;

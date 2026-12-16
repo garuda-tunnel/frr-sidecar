@@ -25,6 +25,22 @@ SIGTERM and SIGINT terminate managed child processes in reverse spawn order
 and exit successfully. Unexpected FRR supervisor exit propagates its exit
 status after child cleanup. Readiness does not monitor every child process.
 
+## Alias announcements
+
+[garp.py](src/garuda_frr/garp.py) reads the rendered `frr.conf` and, once FRR
+is started, polls the kernel for every `ip address A.B.C.D[/N]` configured
+under an `interface` stanza and announces each with `busybox arping -U` on the
+poll that first sees it, from a daemon thread. All addresses share one 60 s
+bound; one that never appears is logged and does not delay the others. The kernel only announces the
+CNI-installed addresses; an address zebra adds later would otherwise leave the
+node with the previous pod's MAC after a restart and blackhole the LAN return
+path until the neighbour entry ages out. Only addresses configured in
+`frr.conf` are announced: the IPAM address of `backbone` is not, and OSPF-only
+stanzas such as `dummy0` carry no `ip address`. An address that never appears,
+a failing `ip`/`arping` call or a timeout is logged per address (`frr-sidecar:
+garp: ...` on stderr) and skipped; it never fails the container or affects the
+other addresses.
+
 ## HTTP endpoints
 
 [vty_bridge.py](src/garuda_frr/vty_bridge.py) binds the command bridge to

@@ -1,9 +1,11 @@
 # FRR unit tests
 
 Tests exercise the packaged runtime in `image/src/garuda_frr`, including
-rendered OSPF configuration, supervisor shutdown and transit route changes.
-The HTTP tests cover the separate command and readiness endpoints. They do
-not prove kernel capabilities or live OSPF convergence.
+rendered OSPF configuration, supervisor shutdown, alias announcements and
+transit route changes. The HTTP tests cover the separate command and readiness
+endpoints. They do not prove kernel capabilities or live OSPF convergence; the
+gratuitous ARP tests replace `ip` and `arping` with fakes, so the emitted
+packet and neighbour update are verified on the stand, not here.
 
 The FRR configuration parser used by tests is local to this directory:
 [_frr_config_parser.py](_frr_config_parser.py).

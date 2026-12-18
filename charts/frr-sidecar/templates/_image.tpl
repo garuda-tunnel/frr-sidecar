@@ -8,6 +8,6 @@ and the marker comment's opening MUST stay on one line (no space before it: the
 default image must render without trailing whitespace), or the release job fails.
 */}}
 {{- define "frr-sidecar.defaultImage" -}}
-ghcr.io/garuda-tunnel/garuda-frr-sidecar:0.3.7{{/* # x-release-version
+ghcr.io/garuda-tunnel/garuda-frr-sidecar:0.3.8{{/* # x-release-version
 */}}
 {{- end -}}

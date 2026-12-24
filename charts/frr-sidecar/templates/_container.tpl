@@ -22,9 +22,13 @@ Required dict keys:
               only frr-source) do not get broken volume references.
               Phase 3+ MAP-aware consumers set injected=true.
 
-Phase 2 changes:
-  - readinessProbe now targets /readyz on port 9179 (0.0.0.0 bind — kubelet reachable).
-    The old /health on 127.0.0.1:7890 is NOT a valid kubelet probe target.
+Probes (port 9179, 0.0.0.0 bind — kubelet reachable; served from a cached
+verdict, never a per-request vtysh call):
+  - readinessProbe /readyz: FRR started and the config was applied.
+  - livenessProbe /livez: fails only on positive evidence that the local
+    control plane is broken (ospfd/zebra disagreement, vtysh hang) — never on
+    neighbors or adjacency. See image/src/garuda_frr/liveness.py.
+  The old /health on 127.0.0.1:7890 is NOT a valid kubelet probe target.
   - Env vars OSPF_INTERFACES, REDISTRIBUTE, OSPF_ROUTER_ID, PROFILE, BACKBONE_IP
     are passed through from .ospf dict for render_frr.py.
   - volumeMounts for /etc/garuda/profile and /etc/garuda/intent are gated on
@@ -89,5 +93,13 @@ is rewritten by the release job from a marker in templates/_image.tpl.
       port: 9179
     initialDelaySeconds: 5
     periodSeconds: 10
+  livenessProbe:
+    httpGet:
+      path: /livez
+      port: 9179
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
 {{- end -}}
 {{- end }}

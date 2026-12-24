@@ -19,6 +19,17 @@ value itself. A transit provider cannot also specify consumer interfaces.
 The transit constants live in the FRR template; the default image comes from
 [the image template](templates/_image.tpl).
 
+The container has a readiness probe on `/readyz` and a liveness probe on
+`/livez` (port 9179), both served from a cached verdict without a per-request
+`vtysh` call. Liveness fails only when the local control plane is provably
+broken (ospfd/zebra disagreement for 3 checks, `vtysh` silent for 5 minutes,
+a verdict older than 5 minutes), never on neighbors or adjacency; the container
+itself exits 1 on any watchfrr restart request after startup (see the runtime
+guide). Garuda's admission policy
+(`map-inject-fabric.yaml` in garuda-internal) injects the container in
+production and must carry the same `livenessProbe`; see the
+[runtime guide](../../image/README.md).
+
 ## Runtime integration
 
 `injected=true` adds profile and intent mounts. The caller must provide the

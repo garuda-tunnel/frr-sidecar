@@ -16,4 +16,8 @@ COPY src /opt/garuda-frr/src
 COPY pyproject.toml /opt/garuda-frr/pyproject.toml
 RUN pip3 install --no-cache-dir --break-system-packages /opt/garuda-frr/
 
+# watchfrr restart hook: fail fast when an FRR daemon dies instead of an in-place restart.
+COPY watchfrr-restart.sh /usr/local/bin/garuda-watchfrr-restart
+RUN chmod 755 /usr/local/bin/garuda-watchfrr-restart
+
 ENTRYPOINT ["garuda-frr-entrypoint"]

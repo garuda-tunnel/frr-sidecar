@@ -23,7 +23,49 @@ See the renderer's module documentation for the supported fields and paths.
 
 SIGTERM and SIGINT terminate managed child processes in reverse spawn order
 and exit successfully. Unexpected FRR supervisor exit propagates its exit
-status after child cleanup. Readiness does not monitor every child process.
+status after child cleanup.
+
+## Fail fast: any restart request after startup ends the container
+
+The entrypoint runs `watchfrr` itself with the restart hook
+[watchfrr-restart.sh](watchfrr-restart.sh) instead of the image's
+`docker-start`. watchfrr calls the hook once to start FRR and again whenever a
+daemon goes down or stops answering its pings. An in-place restart left the
+container half dead in production: after a zebra crash the new mgmtd, ospfd
+and staticd could not lock their pid files while the old ones kept running,
+ospfd held 12 routes, zebra installed 3, and the pod stayed Ready
+(garuda/frr-sidecar#26). Restarting a hung zebra alone reproduces exactly
+that state (new zebra, old ospfd), and a container restart costs the same
+disruption and is always clean. So the hook has two outcomes only:
+
+- the first call, named `all`, claims startup with an exclusive create
+  (`garuda-started`) and runs upstream's `watchfrr.sh restart all`; a call with
+  any other name never starts FRR, claim or not;
+- every later call, whatever the daemon name or the reason (dead or
+  unresponsive), writes `garuda-daemon-lost`, logs, and sends `SIGUSR1` to
+  the entrypoint pid, passed down in `GARUDA_FRR_ENTRYPOINT_PID`. The hook
+  never assumes PID 1 is the entrypoint: with `shareProcessNamespace: true`
+  (Firezone) PID 1 is `pause`, and USR1's default action would tear down the
+  whole sandbox. If the variable is missing or not a pid, the hook signals
+  nothing else — it writes the sentinel and terminates its parent (watchfrr,
+  which forks the hook directly), and the entrypoint still exits 1 from the
+  sentinel once `watchfrr` has ended.
+
+The entrypoint's signal handlers only record the event and forward SIGTERM to
+watchfrr. The main thread waits for watchfrr with a bound: once a stop or a
+loss was requested (also one that arrived before watchfrr existed), watchfrr
+gets SIGTERM and, if it is still running 10 s later, SIGKILL — the container
+never hangs on a stuck watchfrr. After cleanup it picks one exit code from the
+final state: daemon lost (SIGUSR1 seen at any time, or the sentinel file
+present — its content only decorates the log, an unreadable sentinel counts
+too) → 1, even if a stop signal also arrived; orderly stop (SIGTERM/SIGINT)
+→ 0; otherwise watchfrr's own code. A `docker stop` therefore exits 0 within
+the grace period.
+
+A dead daemon is noticed at watchfrr's 5 s poll; a hung one after its ping
+timeout (90 s by default). zebra, mgmtd and staticd always run in this image
+(FRR forces them on); the profile `daemons` file adds the rest, typically
+`ospfd=yes`.
 
 ## Alias announcements
 
@@ -48,9 +90,38 @@ other addresses.
 the pod network namespace. `GET /health` only checks that the bridge serves
 requests.
 
-The separate `0.0.0.0:9179/readyz` endpoint returns 200 when `vtysh show version`
-succeeds and 503 on failure. It does not require OSPF Full adjacency or prove
-that the transit watcher is healthy. Use this endpoint for kubelet readiness.
+The separate `0.0.0.0:9179` server answers the kubelet's readiness and
+liveness probes from one cached verdict. A background thread in
+[liveness.py](src/garuda_frr/liveness.py) compares ospfd with zebra every 15 s;
+probe requests only read that verdict and never run vtysh, so the kubelet's
+1 s timeout cannot fail them on a loaded node.
+
+| Endpoint | 200 | 503 | Probe |
+|---|---|---|---|
+| `/readyz` | FRR started and the config was applied (one vtysh answer) | no vtysh answer yet | readiness |
+| `/livez` | no evidence that the local control plane is broken | see below | liveness |
+
+Liveness fails only on positive evidence, never on network state: zero
+neighbors, adjacency states, route counts and specific prefixes are out of
+scope, so an isolated node stays live. Before the first vtysh answer it is OK
+unless the hang clock runs out; startup is readiness's job. It fails on:
+
+- **ospfd/zebra disagreement**: an ospfd-selected prefix (network and external
+  routes) that zebra does not hold as selected and installed, unless zebra
+  holds that prefix through another protocol (connected or kernel, e.g. the
+  OSPF network on the attached subnet). Only the same non-empty set in 3
+  consecutive checks (about 30 s) fails; a changed set or a check without an
+  answer restarts the count.
+- **vtysh hang**: no successful check for 5 minutes, counted from the checker's
+  start (so FRR that never answers is not live either). A single slow, timed-out
+  or crashing check is unknown and never fails on its own; the checker thread
+  survives any exception anywhere in its loop and logs it with its traceback.
+- **stale verdict**: the published snapshot is older than 5 minutes at request
+  time, whatever stopped the checker (blocked, dead) — a green verdict cannot
+  outlive its checker by more than the hang window.
+
+Verdict changes are logged once (`livez: FAIL (<reason>)`). Neither endpoint
+proves that the transit watcher is healthy.
 
 ## Transit routing
 

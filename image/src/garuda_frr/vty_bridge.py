@@ -20,12 +20,14 @@ a deliberate security boundary and MUST NOT be collapsed into a single app:
       across namespaces, so the kubelet and any host-level attacker cannot
       issue vtysh commands.
 
-  ``readyz_app`` (0.0.0.0:9179) — kubelet readiness probe, host-reachable.
-      /readyz performs only a read-only liveness check (vtysh show version)
-      and returns HTTP 200/503. It binds 0.0.0.0 so the kubelet, which runs
-      in the host network namespace, can reach the pod on port 9179 via the
-      pod IP. This is the ONLY surface exposed to the host. It accepts no
-      writes and carries no privileged capability.
+  ``readyz_app`` (0.0.0.0:9179) — kubelet readiness and liveness probes,
+      host-reachable. /readyz and /livez only read the cached verdict of the
+      background checker in garuda_frr.liveness and return HTTP 200/503; they
+      never run vtysh, so the kubelet's timeout cannot fail them on a loaded
+      node. It binds 0.0.0.0 so the kubelet, which runs in the host network
+      namespace, can reach the pod on port 9179 via the pod IP. This is the
+      ONLY surface exposed to the host. It accepts no writes and carries no
+      privileged capability.
 
 Consolidating both routes onto a single 0.0.0.0 server would expose /vtysh
 to the host network namespace, violating the security boundary. Do not do
@@ -44,11 +46,18 @@ Protocol (main server — 127.0.0.1:7890):
         200 + application/json: {"ok": true} — loopback-only local diagnostics.
         NOT a valid kubelet readinessProbe target (loopback-only, port 7890).
 
-Readiness server (0.0.0.0:9179):
+Probe server (0.0.0.0:9179):
     GET /readyz
-        200 + application/json: {"ok": true} — FRR process up, vtysh responds.
-        503 + application/json: {"ok": false} — FRR not yet up or vtysh fails.
+        200 + application/json: {"ok": true} — FRR started and the config was
+            applied (the checker got at least one vtysh answer).
+        503 + application/json: {"ok": false} — no vtysh answer yet.
         This is the kubelet readinessProbe target (spec §7.4).
+    GET /livez
+        200 + application/json: {"ok": true, "reason": "ok"} — no evidence that
+            the local control plane is broken.
+        503 + application/json: {"ok": false, "reason": "..."} — the ospfd/zebra
+            disagreement or vtysh hang described in garuda_frr.liveness.
+        This is the kubelet livenessProbe target.
         Binds 0.0.0.0 so kubelet can reach it from the host network namespace.
 """
 
@@ -57,11 +66,13 @@ from __future__ import annotations
 import logging
 import subprocess
 import threading
+import time
 
 import click
 from flask import Flask, Response, jsonify, request
 from waitress import serve
 
+from garuda_frr import liveness
 from garuda_frr.vtysh_client import vtysh_run
 
 # ---------------------------------------------------------------------------
@@ -78,7 +89,6 @@ _THREADS = 4
 _READYZ_PORT = 9179
 _READYZ_BIND = "0.0.0.0"
 _READYZ_THREADS = 2
-_READYZ_VTYSH_TIMEOUT = 3
 
 logger = logging.getLogger("vty_bridge")
 
@@ -121,25 +131,22 @@ readyz_app = Flask("readyz")
 
 @readyz_app.get("/readyz")
 def readyz():
-    """Probe: returns 200 when FRR is up and vtysh responds, 503 otherwise.
+    """Readiness: FRR started and the config was applied; served from the cache."""
+    snap = liveness.state.snapshot
+    return jsonify({"ok": snap.ready}), 200 if snap.ready else 503
 
-    Executes `vtysh -c 'show version'` to verify the FRR daemon unix socket is
-    responsive. Does NOT check OSPF adjacency state (spec §7.4).
+
+@readyz_app.get("/livez")
+def livez():
+    """Liveness: positive evidence that the local control plane is broken; cached.
+
+    Status and reason come from one published snapshot, re-checked for
+    freshness at request time (a checker that stopped publishing fails). Never
+    checks neighbors or adjacency: an isolated node is live. See
+    garuda_frr.liveness.
     """
-    try:
-        result = vtysh_run("show version", timeout=_READYZ_VTYSH_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        logger.warning("readyz: vtysh timeout")
-        return jsonify({"ok": False}), 503
-    except OSError as exc:
-        logger.warning("readyz: vtysh OSError: %s", exc)
-        return jsonify({"ok": False}), 503
-
-    if result.returncode != 0:
-        logger.warning("readyz: vtysh returncode=%d", result.returncode)
-        return jsonify({"ok": False}), 503
-
-    return jsonify({"ok": True}), 200
+    ok, reason = liveness.Liveness.verdict(liveness.state.snapshot, time.monotonic())
+    return jsonify({"ok": ok, "reason": reason}), 200 if ok else 503
 
 
 # ---------------------------------------------------------------------------
@@ -148,9 +155,15 @@ def readyz():
 
 
 def _serve_readyz() -> None:
-    """Run the readyz server in a daemon thread."""
+    """Run the probe server in a daemon thread."""
     logger.info("readyz listening on %s:%d", _READYZ_BIND, _READYZ_PORT)
     serve(readyz_app, host=_READYZ_BIND, port=_READYZ_PORT, threads=_READYZ_THREADS)
+
+
+def _start_background() -> None:
+    """Serve the probe server and start the liveness checker."""
+    threading.Thread(target=_serve_readyz, daemon=True, name="readyz-server").start()
+    liveness.start()
 
 
 def main() -> None:
@@ -158,9 +171,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s vty_bridge %(message)s",
     )
-    # Start readyz server in a daemon thread (dies with main thread)
-    t = threading.Thread(target=_serve_readyz, daemon=True, name="readyz-server")
-    t.start()
+    _start_background()
     logger.info("main bridge listening on %s:%d", _BIND, _PORT)
     serve(app, host=_BIND, port=_PORT, threads=_THREADS)
 
@@ -185,8 +196,7 @@ def cli(host: str, port: int) -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s vty_bridge %(message)s",
     )
-    t = threading.Thread(target=_serve_readyz, daemon=True, name="readyz-server")
-    t.start()
+    _start_background()
     logger.info("main bridge listening on %s:%d", host, port)
     serve(app, host=host, port=port, threads=_THREADS)
 

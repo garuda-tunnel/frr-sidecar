@@ -3,9 +3,14 @@
 Tests exercise the packaged runtime in `image/src/garuda_frr`, including
 rendered OSPF configuration, supervisor shutdown, alias announcements and
 transit route changes. The HTTP tests cover the separate command and readiness
-endpoints. They do not prove kernel capabilities or live OSPF convergence; the
+endpoints and the cached liveness verdict, which runs against recorded FRR JSON
+in [fixtures/](fixtures/README.md). They do not prove kernel capabilities or live OSPF convergence; the
 gratuitous ARP tests replace `ip` and `arping` with fakes, so the emitted
 packet and neighbour update are verified on the stand, not here.
+`test_watchfrr_restart.py` runs the real restart hook (`image/watchfrr-restart.sh`)
+against a temporary FRR tree with stubbed `watchfrr.sh` and `kill`; the
+entrypoint tests drive `main()` with event-driven fake children (no sleeps as
+synchronization) and a fake clock for the liveness hang and staleness rules.
 
 The FRR configuration parser used by tests is local to this directory:
 [_frr_config_parser.py](_frr_config_parser.py).

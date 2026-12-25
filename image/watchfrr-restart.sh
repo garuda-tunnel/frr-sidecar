@@ -3,12 +3,24 @@
 #
 # watchfrr runs this once to start FRR (daemon name "all") and again whenever a
 # daemon goes down or stops answering its pings. An in-place restart is never
-# right in this container: after a zebra crash it recreated the incident (new
+# right once FRR is up: after a zebra crash it recreated the incident (new
 # zebra, old ospfd, 12 routes vs 3, pod still Ready, garuda/frr-sidecar#26),
-# and restarting a hung zebra alone reproduces exactly that state. So:
+# and restarting a hung zebra alone reproduces exactly that state. But while
+# the daemons are still coming up, watchfrr itself asks for a restart of a
+# daemon it has just seen Down, about 5 s after the container starts; ending
+# the container on that is a startup race that can loop into
+# CrashLoopBackOff on a starved node. So:
 #
 #   first call, name "all", wins the claim   -> start FRR (upstream)
 #   any other call, any name, any reason      -> end the container
+#
+# The boundary is $V_PATH/garuda-all-up, written once by the liveness checker
+# (garuda_frr.liveness) after `show watchfrr` reported every supervised
+# daemon Up in one check with no restart running. The restart this hook runs
+# is the one `show watchfrr` reports, so the marker cannot appear while a
+# hook is running: a hook forked during startup never finds it under it.
+# Before it exists, a later call gets upstream's
+# in-place restart, exactly as before 0.3.9.
 #
 # Ending the container: record what happened, then signal the entrypoint at
 # the PID it passed in GARUDA_FRR_ENTRYPOINT_PID. Never assume PID 1 is the
@@ -18,8 +30,9 @@
 # (watchfrr forks this hook directly, so $PPID is watchfrr); the entrypoint
 # then reads the sentinel after watchfrr.wait() and exits 1 anyway.
 #
-# State files (read by entrypoint.py):
+# State files (read by entrypoint.py and garuda_frr.liveness):
 #   $V_PATH/garuda-started       created atomically by the one call that starts FRR
+#   $V_PATH/garuda-all-up        written by the liveness checker once every daemon was Up
 #   $V_PATH/garuda-daemon-lost   "<daemon>: <reason>" written by any later call
 set +u
 
@@ -34,9 +47,21 @@ FRR_LIB=${GARUDA_FRR_LIB:-/usr/lib/frr}
 if [ "$1" = all ] && (set -C; : >"$V_PATH/garuda-started") 2>/dev/null; then
 	exec "$FRR_LIB/watchfrr.sh" restart all
 fi
+
+# Startup is not complete: watchfrr is retrying a daemon that is still coming
+# up, which is exactly what upstream's restart does. Same name it asked for.
+# shortcut: a restart forked in the instant between the checker's last
+# "all Up, no restart" reply and its marker write still restarts in place
+# (one in-place restart at the end of startup; the RIB check backs it up);
+# serialize the hook and the marker write with a lock if that is ever seen.
+if [ ! -e "$V_PATH/garuda-all-up" ]; then
+	echo "frr-sidecar: FRR daemon $1: restart requested during startup; restarting in place" >&2
+	exec "$FRR_LIB/watchfrr.sh" restart "$1"
+fi
+
 echo "frr-sidecar: startup already claimed (or $V_PATH not writable); not starting FRR again" >&2
 
-# Not the first call: FRR is up (or was), and watchfrr wants a restart.
+# FRR was up and watchfrr wants a restart: end the container.
 reason="watchfrr restart request"
 pid=""
 [ -r "$V_PATH/$1.pid" ] && pid=$(cat "$V_PATH/$1.pid" 2>/dev/null)

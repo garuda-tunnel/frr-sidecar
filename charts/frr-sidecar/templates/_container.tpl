@@ -26,8 +26,11 @@ Probes (port 9179, 0.0.0.0 bind — kubelet reachable; served from a cached
 verdict, never a per-request vtysh call):
   - readinessProbe /readyz: FRR started and the config was applied.
   - livenessProbe /livez: fails only on positive evidence that the local
-    control plane is broken (ospfd/zebra disagreement, vtysh hang) — never on
-    neighbors or adjacency. See image/src/garuda_frr/liveness.py.
+    control plane is broken (ospfd/zebra disagreement, vtysh hang, startup
+    that never completed) — never on neighbors or adjacency. See
+    image/src/garuda_frr/liveness.py. timeoutSeconds 5 x failureThreshold 6
+    x periodSeconds 10: even the cached answer can be slow on a CPU-starved
+    node, and a false liveness failure there restarts the pod (60 s window).
   The old /health on 127.0.0.1:7890 is NOT a valid kubelet probe target.
   - Env vars OSPF_INTERFACES, REDISTRIBUTE, OSPF_ROUTER_ID, PROFILE, BACKBONE_IP
     are passed through from .ospf dict for render_frr.py.
@@ -99,7 +102,7 @@ is rewritten by the release job from a marker in templates/_image.tpl.
       port: 9179
     initialDelaySeconds: 30
     periodSeconds: 10
-    timeoutSeconds: 2
-    failureThreshold: 3
+    timeoutSeconds: 5
+    failureThreshold: 6
 {{- end -}}
 {{- end }}

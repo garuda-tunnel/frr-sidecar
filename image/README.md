@@ -36,20 +36,41 @@ and staticd could not lock their pid files while the old ones kept running,
 ospfd held 12 routes, zebra installed 3, and the pod stayed Ready
 (garuda/frr-sidecar#26). Restarting a hung zebra alone reproduces exactly
 that state (new zebra, old ospfd), and a container restart costs the same
-disruption and is always clean. So the hook has two outcomes only:
+disruption and is always clean. So the hook has three outcomes:
 
 - the first call, named `all`, claims startup with an exclusive create
   (`garuda-started`) and runs upstream's `watchfrr.sh restart all`; a call with
   any other name never starts FRR, claim or not;
-- every later call, whatever the daemon name or the reason (dead or
-  unresponsive), writes `garuda-daemon-lost`, logs, and sends `SIGUSR1` to
-  the entrypoint pid, passed down in `GARUDA_FRR_ENTRYPOINT_PID`. The hook
-  never assumes PID 1 is the entrypoint: with `shareProcessNamespace: true`
-  (Firezone) PID 1 is `pause`, and USR1's default action would tear down the
-  whole sandbox. If the variable is missing or not a pid, the hook signals
+- a later call while startup is not complete (no `garuda-all-up` yet) runs
+  upstream's in-place restart, `watchfrr.sh restart <name>`, with the name
+  watchfrr asked for: this is what watchfrr itself asks for while the daemons
+  come up, about 5 s after the container starts on a slow node. Ending the
+  container there was a startup race that could loop into CrashLoopBackOff;
+- a later call once startup is complete, whatever the daemon name or the
+  reason (dead or unresponsive), writes `garuda-daemon-lost`, logs, and sends
+  `SIGUSR1` to the entrypoint pid, passed down in `GARUDA_FRR_ENTRYPOINT_PID`.
+  The hook never assumes PID 1 is the entrypoint: with `shareProcessNamespace:`
+  true (Firezone) PID 1 is `pause`, and USR1's default action would tear down
+  the whole sandbox. If the variable is missing or not a pid, the hook signals
   nothing else — it writes the sentinel and terminates its parent (watchfrr,
   which forks the hook directly), and the entrypoint still exits 1 from the
   sentinel once `watchfrr` has ended.
+
+Startup is complete when watchfrr has seen every daemon it supervises Up in
+one check of `show watchfrr` (plain text; 10.7.1 has no JSON form) and that
+check reports no restart in progress (neither the global one nor a daemon's
+`restart running, pid N` / `restarting in N seconds` line). The liveness
+checker in [liveness.py](src/garuda_frr/liveness.py) runs that command every
+2 s until then and writes `$V_PATH/garuda-all-up` once; the hook only reads
+it. The restart the hook runs *is* the restart `show watchfrr` reports, so the
+marker and a running hook are mutually exclusive: a hook forked during
+startup can never find the marker under it. A `show watchfrr` that fails,
+times out (vtysh blocks on a stopped daemon) or reports any daemon
+Init/Down/Connecting/Unresponsive leaves the marker absent; a daemon marked
+`Ignoring Timeout` counts as Up. Startup that never completes fails liveness
+after 5 minutes, counted from the checker's start and evaluated when the probe
+asks (below), so the kubelet restarts the container instead of leaving it in
+the in-place branch forever.
 
 The entrypoint's signal handlers only record the event and forward SIGTERM to
 watchfrr. The main thread waits for watchfrr with a bound: once a stop or a
@@ -92,9 +113,11 @@ requests.
 
 The separate `0.0.0.0:9179` server answers the kubelet's readiness and
 liveness probes from one cached verdict. A background thread in
-[liveness.py](src/garuda_frr/liveness.py) compares ospfd with zebra every 15 s;
-probe requests only read that verdict and never run vtysh, so the kubelet's
-1 s timeout cannot fail them on a loaded node.
+[liveness.py](src/garuda_frr/liveness.py) compares ospfd with zebra every 15 s
+from its start, and additionally polls `show watchfrr` every 2 s until startup
+is complete (that poll never runs the comparison, so "3 checks in a row" keeps
+meaning at least 30 s); probe requests only read that verdict and never run
+vtysh, so a loaded node cannot make them fail on the kubelet's timeout.
 
 | Endpoint | 200 | 503 | Probe |
 |---|---|---|---|
@@ -112,10 +135,18 @@ unless the hang clock runs out; startup is readiness's job. It fails on:
   OSPF network on the attached subnet). Only the same non-empty set in 3
   consecutive checks (about 30 s) fails; a changed set or a check without an
   answer restarts the count.
+- **startup never completed**: `garuda-all-up` has not appeared within 5
+  minutes of the checker's start, i.e. watchfrr never saw every daemon Up at
+  once with no restart in progress (a daemon with a broken config, or one
+  that keeps dying). Until then a slow start is not a liveness failure, and
+  the restart hook restarts in place. The deadline is applied when the probe
+  asks, from the checker's start time carried in the verdict, so a checker
+  that published green just before it and then stalled still fails at it.
 - **vtysh hang**: no successful check for 5 minutes, counted from the checker's
-  start (so FRR that never answers is not live either). A single slow, timed-out
-  or crashing check is unknown and never fails on its own; the checker thread
-  survives any exception anywhere in its loop and logs it with its traceback.
+  start (so FRR that never answers is not live either). A single slow,
+  timed-out or crashing check is unknown and never fails on its own; the
+  checker thread survives any exception anywhere in its loop and logs it with
+  its traceback.
 - **stale verdict**: the published snapshot is older than 5 minutes at request
   time, whatever stopped the checker (blocked, dead) — a green verdict cannot
   outlive its checker by more than the hang window.
@@ -157,5 +188,12 @@ The template records FRR startup capability checks as the reason for retaining
 `SYS_ADMIN`. The watcher does not perform IPVS or netfilter operations; it is
 not evidence that `SYS_ADMIN` is needed. Validate any capability reduction
 against the selected FRR image before changing the runtime policy.
+
+The template's liveness probe is `timeoutSeconds: 5`, `failureThreshold: 6`,
+`periodSeconds: 10`, `initialDelaySeconds: 30` (60 s to restart after the
+first failure). The previous `2 × 3` killed the sidecar on a CPU-starved node
+where even the cached HTTP answer was slow. Garuda's admission policy
+(`map-inject-fabric.yaml`, garuda MR !283) injects the container in
+production and carries the same values.
 
 See [unit tests](../tests/pyunit/README.md) for local verification.

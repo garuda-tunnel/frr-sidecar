@@ -341,7 +341,8 @@ def test_probes_never_call_vtysh(probe_state, monkeypatch):
 def test_checker_thread_records_unknown_and_success(monkeypatch, caplog):
     """The loop turns vtysh failures into unknown and answers into the state.
 
-    It runs until its sleep is stopped; each iteration is one 15 s check.
+    It runs until its sixth sleep is stopped; each iteration is one 15 s
+    check on the clock (the loop compares on a 15 s grid from its start).
     """
     state = Liveness(started=T0)
     outcomes = iter(
@@ -362,15 +363,18 @@ def test_checker_thread_records_unknown_and_success(monkeypatch, caplog):
         return out
 
     monkeypatch.setattr(liveness, "check", next_check)
+    clock = [T0]
+    monkeypatch.setattr(liveness.time, "monotonic", lambda: clock[0])
     sleeps = 0
 
-    def stop_after(count):
+    def advance(seconds):
         nonlocal sleeps
+        clock[0] += seconds
         sleeps += 1
-        if sleeps >= count:
+        if sleeps >= 6:
             raise StopIteration
 
-    monkeypatch.setattr(liveness.time, "sleep", lambda _s: stop_after(6))
+    monkeypatch.setattr(liveness.time, "sleep", advance)
     with caplog.at_level("WARNING"), pytest.raises(StopIteration):
         liveness.run_forever(state)
     # Three unknown checks reset the streak; three identical answers then fail.
@@ -418,3 +422,509 @@ def test_check_uses_recorded_json_through_vtysh_boundary(monkeypatch, incident):
     outputs = iter([ospf_routes, rib])
     monkeypatch.setattr(liveness, "vtysh_json", lambda *_args, **_kwargs: next(outputs))
     assert liveness.check() == missing_prefixes(*incident)
+
+
+# ---------------------------------------------------------------------------
+# Startup completion: the garuda-all-up marker
+# ---------------------------------------------------------------------------
+
+WATCHFRR_STARTING = (FIXTURES / "show_watchfrr_starting.txt").read_text()
+WATCHFRR_ALL_UP = (FIXTURES / "show_watchfrr_all_up.txt").read_text()
+WATCHFRR_ALL_UP_RESTARTING = (FIXTURES / "show_watchfrr_all_up_restarting.txt").read_text()
+
+
+@pytest.fixture
+def not_started(all_up_marker: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Remove the autouse marker: startup has not completed."""
+    all_up_marker.unlink()
+    return all_up_marker
+
+
+@pytest.fixture
+def unwritable_marker(all_up_marker: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The marker's parent is a plain file: creating it fails for any user."""
+    all_up_marker.unlink()
+    all_up_marker.write_text("not a directory")
+    marker = all_up_marker / "garuda-all-up"
+    monkeypatch.setattr(liveness, "ALL_UP_MARKER", marker)
+    return marker
+
+
+def test_daemon_states_parses_the_recorded_startup_output():
+    """``show watchfrr`` is plain text (no JSON form in 10.7.1): one line per
+    daemon, ``  <name padded to 20> <state>``, plus header lines, a
+    ``global restart running`` line and blank lines. Recorded byte-exact from
+    the real container during startup (all four Down) and after it (all Up)."""
+    down = {"mgmtd": "Down", "zebra": "Down", "ospfd": "Down", "staticd": "Down"}
+    assert liveness.daemon_states(WATCHFRR_STARTING) == down
+    assert liveness.daemon_states(WATCHFRR_ALL_UP) == dict.fromkeys(down, "Up")
+
+
+def test_daemon_states_ignores_restart_lines_and_ignoring_timeout():
+    """The lines watchfrr adds between daemons (restart running, back-off)
+    are indented by six and are not daemons; ``Up/Ignoring Timeout`` is Up
+    (the operator told watchfrr not to restart it); any other state is not."""
+    text = "\n".join(
+        [
+            "watchfrr global phase: Startup",
+            "  zebra                Up",
+            "      restart running, pid 42",
+            "  ospfd                Unresponsive/Ignoring Timeout",
+            "  staticd              Down",
+            "      restarting in 5 seconds (5s backoff interval)",
+            "  bgpd                 Connecting",
+            "  mgmtd                Init",
+            "",
+        ]
+    )
+    assert liveness.daemon_states(text) == {
+        "zebra": "Up",
+        "ospfd": "Unresponsive",
+        "staticd": "Down",
+        "bgpd": "Connecting",
+        "mgmtd": "Init",
+    }
+    assert liveness.daemon_states("watchfrr global phase: Idle\n") == {}
+
+
+def test_one_daemon_not_up_is_not_all_up():
+    """The marker needs every supervised daemon Up in the same check."""
+    up = liveness.daemon_states(WATCHFRR_ALL_UP)
+    assert liveness.all_up(up) is True
+    assert liveness.all_up({**up, "staticd": "Down"}) is False
+    assert liveness.all_up({**up, "ospfd": "Connecting"}) is False
+    assert liveness.all_up({**up, "ospfd": "Unresponsive"}) is False
+    assert liveness.all_up({}) is False  # nothing parsed is never all up
+
+
+def test_restart_running_is_detected_in_the_recorded_output():
+    """``show watchfrr`` reports a restart in progress as the global line
+    (indent 4, during the initial ``restart all``) or under a daemon
+    (indent 6, after the daemon lines). Both must be recognised, and the
+    header's ``Restart Command:`` line is not a running restart."""
+    assert liveness.restart_running(WATCHFRR_STARTING) is True  # global restart running
+    assert liveness.restart_running(WATCHFRR_ALL_UP_RESTARTING) is True  # per daemon
+    assert liveness.restart_running(WATCHFRR_ALL_UP) is False
+    backing_off = (
+        "  staticd              Down\n      restarting in 8 seconds (20s backoff interval)\n"
+    )
+    assert liveness.restart_running(backing_off) is True
+
+
+def test_all_up_daemons_with_a_restart_still_running_do_not_mark_startup(
+    monkeypatch, not_started, caplog
+):
+    """Regression: the marker and a running restart are mutually exclusive.
+
+    The hook process is itself the restart that ``show watchfrr`` reports.
+    With the marker written while that restart is still running, a hook
+    forked during startup could read the marker and end the container for a
+    request that belonged to startup. The recorded output here (all four
+    daemons Up, ``restart running, pid 141``) is the real cut-over moment
+    of the slow-start scenario.
+
+    Code: garuda_frr.liveness._observe_startup
+    Assertion: every check that reports a restart leaves the marker absent,
+    however many there are; the first check without one writes it."""
+
+    def run(answers: list[str], until: float, caplog) -> None:
+        monkeypatch.setattr(
+            liveness,
+            "vtysh_run",
+            lambda *_a, **_k: subprocess.CompletedProcess(["vtysh"], 0, stdout=next(answers)),
+        )
+        clock = [T0]
+
+        def advance(seconds):
+            clock[0] += seconds
+            if clock[0] >= until:
+                raise StopIteration
+
+        monkeypatch.setattr(liveness.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(liveness.time, "sleep", advance)
+        monkeypatch.setattr(liveness, "check", lambda: frozenset())
+        with caplog.at_level("INFO"), pytest.raises(StopIteration):
+            liveness.run_forever(Liveness(started=T0))
+
+    # Three checks, all daemons Up each time, a restart running each time.
+    run(iter([WATCHFRR_ALL_UP_RESTARTING] * 3), T0 + 3 * liveness.STARTUP_CHECK_INTERVAL, caplog)
+    assert not not_started.exists()
+    assert caplog.text.count("a watchfrr restart is still running") == 3
+    # The restart is gone: the very next check writes the marker.
+    run(iter([WATCHFRR_ALL_UP, WATCHFRR_ALL_UP]), T0 + 2 * liveness.STARTUP_CHECK_INTERVAL, caplog)
+    assert not_started.is_file()
+
+
+def test_checker_writes_the_marker_once_every_daemon_is_up(monkeypatch, not_started):
+    """The checker asks ``show watchfrr`` and writes the marker only when all
+    daemons are Up; one daemon still Down leaves it absent for the next check.
+    The loop runs every ``STARTUP_CHECK_INTERVAL`` until then and every
+    ``CHECK_INTERVAL`` after."""
+    answers = iter([WATCHFRR_STARTING, WATCHFRR_ALL_UP, WATCHFRR_ALL_UP])
+    commands = []
+
+    def fake_run(command, timeout=None):
+        commands.append(command)
+        return subprocess.CompletedProcess(["vtysh"], 0, stdout=next(answers), stderr="")
+
+    monkeypatch.setattr(liveness, "vtysh_run", fake_run)
+    clock = [T0]
+
+    def advance(seconds):
+        clock[0] += seconds
+        if clock[0] >= T0 + 4:
+            raise StopIteration
+
+    monkeypatch.setattr(liveness.time, "monotonic", lambda: clock[0])
+    sleeps: list[float] = []
+    monkeypatch.setattr(liveness.time, "sleep", lambda s: sleeps.append(s) or advance(s))
+
+    def no_vtysh():
+        raise OSError("no vtysh")
+
+    monkeypatch.setattr(liveness, "check", no_vtysh)
+    with pytest.raises(StopIteration):
+        liveness.run_forever(Liveness(started=T0))
+    # t=0: all Down -> no marker; t=2: all Up -> marker. From then on the
+    # loop sleeps straight to the next comparison (t=15) and never polls
+    # watchfrr again.
+    assert commands == ["show watchfrr", "show watchfrr"]
+    assert not_started.is_file()
+    assert sleeps == [liveness.STARTUP_CHECK_INTERVAL, liveness.CHECK_INTERVAL - 2]
+
+
+def test_checker_keeps_the_marker_absent_while_a_daemon_is_down(monkeypatch, not_started, caplog):
+    """A daemon that never comes up: every check sees it Down, the marker is
+    never written, and the verdict says which daemon is missing."""
+    monkeypatch.setattr(
+        liveness,
+        "vtysh_run",
+        lambda *_a, **_k: subprocess.CompletedProcess(["vtysh"], 0, stdout=WATCHFRR_STARTING),
+    )
+    clock = [T0]
+    monkeypatch.setattr(liveness.time, "monotonic", lambda: clock[0])
+
+    def advance(seconds):
+        clock[0] += seconds
+        if clock[0] >= T0 + 3 * liveness.STARTUP_CHECK_INTERVAL:
+            raise StopIteration
+
+    monkeypatch.setattr(liveness.time, "sleep", advance)
+    monkeypatch.setattr(liveness, "check", lambda: frozenset())
+    with caplog.at_level("INFO"), pytest.raises(StopIteration):
+        liveness.run_forever(Liveness(started=T0))
+    assert not not_started.exists()
+    assert "'staticd': 'Down'" in caplog.text
+
+
+def test_show_watchfrr_failure_is_retried_not_fatal(monkeypatch, not_started, caplog):
+    """A failing or hanging ``show watchfrr`` (vtysh blocks on a stopped
+    daemon) is one check without an answer: logged, marker absent, thread
+    alive. A non-zero exit is a failure even when its stdout happens to look
+    complete: vtysh prints partial output before it fails."""
+    outcomes = iter(
+        [
+            subprocess.TimeoutExpired("vtysh", 10),
+            subprocess.CompletedProcess(["vtysh"], 1, stdout=WATCHFRR_ALL_UP, stderr="% error"),
+            OSError("vtysh: exec failed"),
+        ]
+    )
+
+    def fake_run(*_args, **_kwargs):
+        out = next(outcomes)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    monkeypatch.setattr(liveness, "vtysh_run", fake_run)
+    clock = [T0]
+
+    def advance(seconds):
+        clock[0] += seconds
+        if clock[0] >= T0 + 3 * liveness.STARTUP_CHECK_INTERVAL:
+            raise StopIteration
+
+    monkeypatch.setattr(liveness.time, "sleep", advance)
+    monkeypatch.setattr(liveness, "check", lambda: frozenset())
+    with caplog.at_level("WARNING"), pytest.raises(StopIteration):
+        liveness.run_forever(Liveness(started=T0))
+    assert not not_started.exists()
+    assert caplog.text.count("show watchfrr failed") == 3
+    assert "returncode=1" in caplog.text
+    assert "iteration failed" not in caplog.text
+
+
+def test_marker_write_failure_does_not_kill_the_checker(monkeypatch, unwritable_marker, caplog):
+    """An unwritable marker (here: its parent is a file, which fails for any
+    user, root included): the error is logged and the loop goes on; the hook
+    then stays in its startup branch and the startup rule fails liveness."""
+    monkeypatch.setattr(
+        liveness,
+        "vtysh_run",
+        lambda *_a, **_k: subprocess.CompletedProcess(["vtysh"], 0, stdout=WATCHFRR_ALL_UP),
+    )
+    clock = [T0]
+
+    def advance(seconds):
+        clock[0] += seconds
+        if clock[0] >= T0 + 2 * liveness.STARTUP_CHECK_INTERVAL:
+            raise StopIteration
+
+    monkeypatch.setattr(liveness.time, "sleep", advance)
+    monkeypatch.setattr(liveness, "check", lambda: frozenset())
+    with caplog.at_level("ERROR"), pytest.raises(StopIteration):
+        liveness.run_forever(Liveness(started=T0))
+    # Both checks saw all Up and retried the write; neither killed the loop.
+    assert caplog.text.count("cannot write") == 2
+    assert "iteration failed" not in caplog.text
+
+
+def _startup_loop(monkeypatch, not_started, watchfrr: str, missing: list, until: float):
+    """Drive ``run_forever`` on a fake clock while startup never completes:
+    ``watchfrr`` is the perpetual ``show watchfrr`` answer and ``missing``
+    the successive route-comparison results. Returns the state it fed, the
+    times at which the comparison ran and the sleeps the loop took."""
+    comparisons: list[float] = []
+    clock = [T0]
+    answers = iter(missing)
+
+    def fake_check():
+        comparisons.append(clock[0])
+        return frozenset(next(answers, missing[-1]))
+
+    def advance(seconds):
+        clock[0] += seconds
+        if clock[0] >= until:
+            raise StopIteration
+
+    monkeypatch.setattr(liveness, "check", fake_check)
+    monkeypatch.setattr(
+        liveness,
+        "vtysh_run",
+        lambda *_a, **_k: subprocess.CompletedProcess(["vtysh"], 0, stdout=watchfrr),
+    )
+    monkeypatch.setattr(liveness.time, "monotonic", lambda: clock[0])
+    sleeps: list[float] = []
+    monkeypatch.setattr(liveness.time, "sleep", lambda s: sleeps.append(s) or advance(s))
+    state = Liveness(started=T0)
+    with pytest.raises(StopIteration):
+        liveness.run_forever(state)
+    return state, comparisons, sleeps
+
+
+def test_route_comparison_keeps_its_15s_cadence_during_startup(monkeypatch, not_started):
+    """During startup the loop polls ``show watchfrr`` every 2 s, but the
+    ospfd/zebra comparison keeps its 15 s cadence from the checker's start:
+    it is two vtysh calls against a control plane that is still coming up,
+    and the "same set in 3 checks" rule must keep meaning at least 30 s.
+
+    Code: garuda_frr.run_forever
+    Assertion: in 32 s of startup no sleep is longer than the 2 s poll, and
+    the comparison ran exactly CHECK_INTERVAL after the previous one (0, 15,
+    30), never more often."""
+    _state, comparisons, sleeps = _startup_loop(
+        monkeypatch, not_started, WATCHFRR_STARTING, [[]], T0 + 32
+    )
+    assert all(0 < s <= liveness.STARTUP_CHECK_INTERVAL for s in sleeps)
+    assert comparisons == [T0 + i * liveness.CHECK_INTERVAL for i in range(3)]
+
+
+def test_a_stall_never_replays_missed_comparisons(monkeypatch, not_started):
+    """After the loop was stalled (a starved node), it runs one comparison,
+    not a burst of the missed ones: three in a row must still span >= 30 s,
+    or a transient disagreement would fail /livez within seconds.
+
+    Code: garuda_frr.run_forever
+    Assertion: with the loop frozen from t=0 to t=45, the comparisons run at
+    0, 45, 60 and 75: none in between, each >= CHECK_INTERVAL after the last."""
+    comparisons: list[float] = []
+    clock = [T0]
+
+    def fake_check():
+        comparisons.append(clock[0])
+        return frozenset()
+
+    def sleep(seconds):
+        # The first sleep is the stall: the loop wakes 45 s later.
+        clock[0] = T0 + 45 if clock[0] == T0 else clock[0] + seconds
+        if clock[0] >= T0 + 76:
+            raise StopIteration
+
+    monkeypatch.setattr(liveness, "check", fake_check)
+    monkeypatch.setattr(
+        liveness,
+        "vtysh_run",
+        lambda *_a, **_k: subprocess.CompletedProcess(["vtysh"], 0, stdout=WATCHFRR_STARTING),
+    )
+    monkeypatch.setattr(liveness.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(liveness.time, "sleep", sleep)
+    with pytest.raises(StopIteration):
+        liveness.run_forever(Liveness(started=T0))
+    assert comparisons == [T0, T0 + 45, T0 + 60, T0 + 75]
+
+
+def test_marker_written_after_the_last_publication_counts_at_request_time(
+    not_started: Path,
+):
+    """The checker published an incomplete snapshot at t=285 and then wrote
+    the marker at t=299 without publishing again: a request at t=300 must
+    not report a failed startup.
+
+    Code: garuda_frr.Liveness.verdict
+    Assertion: failed startup at t=300 while the marker file is absent; ok
+    once it exists, with the same snapshot."""
+    state = Liveness(started=T0)
+    state.observe_success(frozenset(), T0 + 285)
+    snap = state.snapshot
+    assert not snap.startup_complete
+    assert Liveness.verdict(snap, T0 + liveness.STARTUP_SECONDS)[0] is False
+    not_started.touch()
+    assert Liveness.verdict(snap, T0 + liveness.STARTUP_SECONDS) == (True, snap.reason)
+
+
+def test_transient_disagreement_during_startup_cannot_fail_in_under_30s(monkeypatch, not_started):
+    """A disagreement seen by every comparison of a starting control plane
+    must not add up to "3 checks in a row" in 4 s: the comparison runs on
+    its 15 s cadence, so the third identical set is seen no earlier than
+    30 s after the first, and until then liveness is ok.
+
+    Regression: the first version ran the comparison on every 2 s poll, so a
+    startup-time disagreement failed /livez at the 6th second.
+    Code: garuda_frr.run_forever, garuda_frr.Liveness._reason
+    Assertion: ok one moment before the third comparison, fails at it."""
+    # Stop the loop right after the second comparison was published.
+    state, comparisons, _ = _startup_loop(
+        monkeypatch,
+        not_started,
+        WATCHFRR_STARTING,
+        [["10.201.1.1/32"]],
+        T0 + liveness.CHECK_INTERVAL + liveness.STARTUP_CHECK_INTERVAL,
+    )
+    assert len(comparisons) == 2
+    assert state.missing_streak == 2
+    assert state.live(comparisons[-1]) == (True, "ok")
+    # Let it run on: the third comparison, no earlier than 30 s after the
+    # first, is the one that fails.
+    state, comparisons, _ = _startup_loop(
+        monkeypatch,
+        not_started,
+        WATCHFRR_STARTING,
+        [["10.201.1.1/32"]],
+        T0 + 16 * liveness.STARTUP_CHECK_INTERVAL,
+    )
+    assert len(comparisons) == 3
+    first, third = comparisons[0], comparisons[2]
+    assert third - first >= 2 * liveness.CHECK_INTERVAL
+    assert state.missing_streak == 3
+    assert "ospfd routes missing" in state.live(third)[1]
+
+# ---------------------------------------------------------------------------
+# Startup rule: no marker within 5 minutes of checker start fails /livez
+# ---------------------------------------------------------------------------
+
+
+def test_startup_not_complete_fails_livez_at_five_minutes(not_started):
+    """A daemon that never came up is not live after 5 minutes, counted from
+    the checker's start: the kubelet restarts the container. One second
+    before the boundary it is not a liveness failure (startup is readiness's
+    job)."""
+    state = Liveness(started=T0)
+    state.observe_success(frozenset(), T0 + 299)
+    assert state.live(T0 + 299) == (True, "ok")
+    state.observe_success(frozenset(), T0 + 300)
+    ok, reason = state.live(T0 + 300)
+    assert ok is False
+    assert "startup did not complete" in reason
+
+
+def test_startup_rule_never_fires_with_the_marker(all_up_marker):
+    """Once the marker exists the startup rule is gone, however long the
+    checker has been running; the hang clock still applies."""
+    state = Liveness(started=T0)
+    state.observe_success(frozenset(), T0)
+    state.observe_success(frozenset(), T0 + liveness.STARTUP_SECONDS + 3600)
+    assert state.live(T0 + liveness.STARTUP_SECONDS + 3600) == (True, "ok")
+    # Same age without a successful check: the hang rule still fails it.
+    state = Liveness(started=T0)
+    state.observe_unknown(T0 + liveness.STARTUP_SECONDS + 3600)
+    assert "vtysh unanswered" in state.live(T0 + liveness.STARTUP_SECONDS + 3600)[1]
+
+
+def test_startup_rule_follows_the_marker_not_a_latched_flag(not_started):
+    """The rule is re-evaluated from the marker on every publish: startup that
+    completes after the deadline is live again on the next check (vtysh is
+    answering, so no other rule applies)."""
+    state = Liveness(started=T0)
+    state.observe_success(frozenset(), T0 + liveness.STARTUP_SECONDS)
+    assert state.live(T0 + liveness.STARTUP_SECONDS)[0] is False
+    not_started.touch()
+    state.observe_success(frozenset(), T0 + liveness.STARTUP_SECONDS + 1)
+    assert state.live(T0 + liveness.STARTUP_SECONDS + 1) == (True, "ok")
+
+
+def test_startup_deadline_holds_when_the_checker_stalls(not_started):
+    """Regression: the deadline is applied at request time from the snapshot,
+    not only when the checker publishes. A checker whose last green verdict
+    was published at t=299 and which then stalled (no publication at all,
+    well inside the 5-minute hang window) must still fail at t=300.
+
+    Code: garuda_frr.Liveness.verdict
+    Assertion: ok at 299 from the same snapshot, 503 at 300 from the same
+    snapshot, with the startup reason and not the stale one."""
+    state = Liveness(started=T0)
+    state.observe_success(frozenset(), T0 + 299)
+    snap = state.snapshot
+    assert snap.published_at == T0 + 299
+    assert state.live(T0 + 299) == (True, "ok")
+    assert Liveness.verdict(snap, T0 + 300) == (
+        False,
+        "FRR startup did not complete: not every daemon was seen Up by watchfrr",
+    )
+    assert Liveness.verdict(snap, T0 + 400)[0] is False
+
+
+def test_startup_deadline_not_applied_once_the_marker_exists(all_up_marker):
+    """With the marker the request-time startup rule is off: a green snapshot
+    from t=299 stays ok at t=300 (the hang and stale rules still apply)."""
+    state = Liveness(started=T0)
+    state.observe_success(frozenset(), T0 + 299)
+    assert Liveness.verdict(state.snapshot, T0 + liveness.STARTUP_SECONDS) == (True, "ok")
+    assert Liveness.verdict(state.snapshot, T0 + 299 + liveness.HANG_SECONDS)[0] is False
+
+
+def test_livez_503_at_the_deadline_from_a_stalled_checker(probe_state, all_up_marker):
+    """Through the HTTP handler: the checker published green at t=299 and
+    nothing since; the request at t=300 is a 503 with the startup reason."""
+    state, client, clock = probe_state
+    all_up_marker.unlink()
+    state.observe_success(frozenset(), T0 + 299)
+    clock[0] = T0 + 299
+    assert client.get("/livez").status_code == 200
+    clock[0] = T0 + liveness.STARTUP_SECONDS
+    resp = client.get("/livez")
+    assert resp.status_code == 503
+    assert "startup did not complete" in resp.get_json()["reason"]
+
+
+def test_livez_503_startup_never_completed(probe_state, all_up_marker):
+    """Through the HTTP handler: 503 with the reason once the window is over
+    and the marker is missing, 200 before."""
+    state, client, clock = probe_state
+    all_up_marker.unlink()
+    feed(state, [frozenset()] * 20)  # T0 .. T0+285: healthy checks, no marker
+    clock[0] = T0 + 299
+    assert client.get("/livez").status_code == 200
+    clock[0] = T0 + liveness.STARTUP_SECONDS
+    state.observe_success(frozenset(), clock[0])
+    resp = client.get("/livez")
+    assert resp.status_code == 503
+    assert "startup did not complete" in resp.get_json()["reason"]
+
+
+def test_other_reasons_outrank_startup(not_started):
+    """A disagreement is reported first: it is the stronger evidence and
+    must stay actionable whether or not startup completed."""
+    state = Liveness(started=T0)
+    for i in range(3):
+        state.observe_success(frozenset({"10.201.1.1/32"}), T0 + 300 + 15 * i)
+    assert "ospfd routes missing" in state.live(T0 + 330)[1]

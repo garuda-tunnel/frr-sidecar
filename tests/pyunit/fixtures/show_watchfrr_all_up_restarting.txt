@@ -1,0 +1,13 @@
+watchfrr global phase: Idle
+ Restart Command: "/usr/local/bin/garuda-watchfrr-restart %s"
+ Start Command: "/usr/lib/frr/watchfrr.sh start %s"
+ Stop Command: "/usr/lib/frr/watchfrr.sh stop %s"
+ Min Restart Interval: 5
+ Max Restart Interval: 600
+ Restart Timeout: 90
+ Reading Configuration: no
+  mgmtd                Up
+  zebra                Up
+  ospfd                Up
+  staticd              Up
+      restart running, pid 141

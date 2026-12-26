@@ -38,4 +38,3 @@ links the deployed Python package. Keep `/readyz` separate from the
 loopback command bridge, and do not gate readiness on OSPF Full adjacency.
 
 Verify image changes against the package installed by `image/Dockerfile`.
-The old standalone scripts under `image/` are not the deployed entrypoints.

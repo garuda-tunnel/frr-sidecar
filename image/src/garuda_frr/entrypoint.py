@@ -1,99 +1,113 @@
-"""garuda-frr-entrypoint — container entrypoint orchestrator.
+"""garuda-frr-entrypoint: render the FRR configuration, start FRR, supervise it.
 
-Replaces the legacy bash entrypoint.sh. Responsibilities:
-  1. Read BACKBONE_IP from the backbone interface (Python parse of `ip -j addr show`).
-  2. Render frr.conf via garuda_frr.render (function call, no subprocess hop).
-  3. Validate via `vtysh -CC` subprocess.
-  4. Spawn transit_watcher and vty_bridge as managed child processes (Popen).
-  5. Run the FRR supervisor (watchfrr) as a managed child, with a restart hook
-     that ends the container on any restart request after startup instead of
-     restarting in place (garuda/frr-sidecar#26).
-  6. Announce the addresses FRR installs with gratuitous ARP (garuda_frr.garp,
-     background thread) so a recreated pod's neighbours drop the old MAC.
-  7. Signal handlers only record what happened and forward SIGTERM to watchfrr;
-     the main thread terminates children in deterministic order (transit_watcher,
-     vty_bridge, watchfrr) once watchfrr has exited. A handler that shut things
-     down itself would re-enter Popen.wait() while the main thread is inside it.
-  8. Exit 1 when a daemon was lost (restart hook sent SIGUSR1 to the pid the
-     entrypoint gave it in GARUDA_FRR_ENTRYPOINT_PID — never assumed to be 1,
-     pods with shareProcessNamespace have `pause` there), 0 on an orderly stop,
-     otherwise watchfrr's own exit code.
+The entrypoint owns the whole FRR lifecycle: the probe server, startup within
+its budget, the watchfrr spawn, supervision and one outcome (exit code and
+termination message). It never stops the FRR daemons or waits for any
+process on the way out: it exits, and the container runtime kills what is
+left. The contract is documented once, in ``image/README.md`` ("FRR
+lifecycle"); this module implements it:
 
-Why Python (vs the previous bash entrypoint.sh):
-  - bash trap discarded by `exec`; replacing with `& wait $!` worked but is fragile.
-  - subprocess.Popen + signal.signal gives deterministic, testable signal handling.
-  - render() callable directly instead of subprocess + stdout redirect.
-  - single Python toolchain in the image (parity with render, vty_bridge, transit_watcher).
+- ``main`` runs the steps in contract order;
+- ``prepare``, ``start_frr`` and ``Steps`` are startup (each external step in
+  its own process group, interrupted by a stop signal);
+- ``expire_startup`` is the startup budget, a timer started with the
+  entrypoint: the only owner of the deadline;
+- ``wait_for_end`` is supervision after the watchfrr spawn;
+- ``outcome`` turns the final state into the exit code and the message.
+
+Signal handlers record the signal and drop readiness; the main thread acts.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
-import time
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from types import FrameType
+from typing import NoReturn
 
 import click
 
-from garuda_frr import garp, render
+from garuda_frr import garp, liveness, probes, render
 
-# Same launch as /usr/lib/frr/docker-start (daemon_list reads /etc/frr/daemons),
-# plus the fail-fast restart hook. watchfrr's default --min-restart-interval 60
-# would postpone the zebra-triggered restart during the container's first minute.
-_DAEMON_LOST = Path("/var/run/frr/garuda-daemon-lost")
-_WATCHFRR = (
-    "source /usr/lib/frr/frrcommon.sh && "
-    'log_success_msg() { echo "$@"; } && log_warning_msg() { echo "$@" >&2; } && '
-    'log_failure_msg() { echo "$@" >&2; } && '
-    "exec /usr/lib/frr/watchfrr --min-restart-interval 5 "
-    "-r '/usr/local/bin/garuda-watchfrr-restart %s' $(daemon_list)"
+_RUN_DIR = Path("/var/run/frr")
+_DAEMON_LOST = _RUN_DIR / "garuda-daemon-lost"
+_TERMINATION_LOG = Path("/dev/termination-log")
+_FRR_CONF = Path("/etc/frr/frr.conf")
+_WATCHFRR = "/usr/lib/frr/watchfrr"
+_HOOK = "/usr/local/bin/garuda-watchfrr-restart"
+
+# Upstream's daemon helpers, with the log functions frrcommon.sh expects from
+# its caller (as docker-start provides them). The step's own command follows.
+_FRRCOMMON = (
+    ". /usr/lib/frr/frrcommon.sh || exit 1\n"
+    'log_success_msg() { echo "$@"; }\n'
+    'log_warning_msg() { echo "$@" >&2; }\n'
+    'log_failure_msg() { echo "$@" >&2; }\n'
+)
+# daemon_list declares its own locals `enabled` and `disabled`; it must be
+# given upstream's caller names (all_stop) or the results vanish.
+_DAEMON_LIST = (
+    "daemon_list enabled_daemons disabled_daemons || exit 1\n"
+    'printf "%s\\n" "$enabled_daemons" "$disabled_daemons" "$DAEMONS"\n'
 )
 
+_POLL_SECONDS = 0.2
+"""Supervision and step poll; also the bound on noticing a stop signal during a
+step, a watchfrr exit or a sentinel written without a signal."""
 
-def get_backbone_ip(iface: str = "backbone") -> str:
-    """Parse `ip -j addr show <iface>` JSON for the first IPv4 address.
+_STOP_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT})
 
-    Exits with code 1 on failure so kubelet retries the container
-    (per AGENTS.md: if backbone interface is absent, entrypoint MUST exit non-zero).
+DAEMON_LOST = "daemon lost"
+STARTUP_FAILED = "startup failed"
+WATCHFRR_EXITED = "watchfrr exited"
+STOPPED = "stopped"
+
+
+def get_backbone_ip(steps: Steps, iface: str = "backbone") -> str:
+    """First IPv4 address of ``iface``, from ``ip -j addr show``, as a startup step.
+
+    Raises ``StartupFailedError`` when there is none: the container must not
+    run without its backbone interface (the kubelet restarts it).
     """
+    argv = ["ip", "-j", "addr", "show", iface]
+    rc, out = steps.run(f"ip addr show {iface}", argv, capture=True)
+    if rc != 0:
+        msg = f"cannot resolve the {iface} address: ip exited {rc}"
+        raise StartupFailedError(msg)
     try:
-        result = subprocess.run(
-            ["ip", "-j", "addr", "show", iface],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=5,
-        )
-        data = json.loads(result.stdout)
-        return data[0]["addr_info"][0]["local"]
-    except (
-        subprocess.CalledProcessError,
-        subprocess.TimeoutExpired,
-        json.JSONDecodeError,
-        IndexError,
-        KeyError,
-    ) as e:
-        click.echo(f"FATAL: cannot resolve {iface} IP: {e}", err=True)
-        sys.exit(1)
+        return str(json.loads(out)[0]["addr_info"][0]["local"])
+    except (ValueError, IndexError, KeyError, TypeError) as exc:
+        msg = f"cannot resolve the {iface} address: {exc!r}"
+        raise StartupFailedError(msg) from exc
 
 
 def render_and_write_frr_conf() -> None:
-    """Render frr.conf via garuda_frr.render and write to /etc/frr/frr.conf."""
-    conf = render.render_all_from_env()
-    Path("/etc/frr").mkdir(parents=True, exist_ok=True)
-    Path("/etc/frr/frr.conf").write_text(conf)
-
-
-def validate_frr_conf() -> None:
-    """Run `vtysh -CC /etc/frr/frr.conf`. Exit 1 on failure."""
+    """Render frr.conf via garuda_frr.render and write it; raises ``StartupFailedError``."""
     try:
-        subprocess.run(["vtysh", "-CC", "/etc/frr/frr.conf"], check=True, timeout=10)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        click.echo(f"FATAL: vtysh -CC failed: {e}", err=True)
-        sys.exit(1)
+        conf = render.render_all_from_env()
+    except render.RenderError as exc:
+        msg = f"render failed: {exc}"
+        raise StartupFailedError(msg) from exc
+    _FRR_CONF.parent.mkdir(parents=True, exist_ok=True)
+    _FRR_CONF.write_text(conf)
+
+
+def validate_frr_conf(steps: Steps) -> None:
+    """``vtysh -CC`` on the rendered frr.conf as a startup step; raises ``StartupFailedError``."""
+    rc, _ = steps.run("vtysh -CC", ["vtysh", "-CC", str(_FRR_CONF)])
+    if rc != 0:
+        msg = f"vtysh -CC {_FRR_CONF} exited {rc}"
+        raise StartupFailedError(msg)
 
 
 def copy_vtysh_conf_if_present() -> None:
@@ -117,133 +131,240 @@ def copy_daemons_if_present() -> None:
         click.echo(f"frr-sidecar: copied {src} -> /etc/frr/daemons", err=True)
 
 
-WATCHFRR_KILL_SECONDS = 10.0
-"""After a stop or loss was requested: TERM to watchfrr, then KILL if it is still here."""
-
-_STOP_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT})
+class StartupFailedError(Exception):
+    """Startup cannot complete; the message is the termination detail."""
 
 
-def exit_code(watchfrr_rc: int | None, daemon_lost: bool, stopping: bool) -> int:
-    """Pick the container's exit code; a lost daemon outranks an orderly stop."""
-    if daemon_lost:
-        return 1
-    if stopping:
-        return 0
-    assert watchfrr_rc is not None
-    return watchfrr_rc if watchfrr_rc >= 0 else 128 - watchfrr_rc
+class StopRequestedError(Exception):
+    """SIGTERM or SIGINT arrived during startup."""
 
 
-def daemon_lost_reason(received: list[int]) -> str:
-    """Why the container ends, or ``""``: SIGUSR1 from the hook or the sentinel
-    file. The sentinel's mere existence counts; its content only decorates the
-    log, so an unreadable one (a directory, permissions) must not raise here."""
-    if _DAEMON_LOST.exists():
-        try:
-            lost = _DAEMON_LOST.read_text().strip()
-        except OSError as exc:
-            click.echo(f"frr-sidecar: cannot read {_DAEMON_LOST}: {exc}", err=True)
-            lost = ""
-        return (
-            f"FATAL: FRR {lost or 'daemon lost'}; ending the container so the kubelet restarts it"
-        )
-    return "FATAL: FRR daemon lost (SIGUSR1); ending the container so the kubelet restarts it"
+def frr_step(command: str, *args: str) -> list[str]:
+    """argv running ``command`` (positional ``args`` as ``$1``...) after sourcing frrcommon.sh."""
+    return ["/bin/bash", "-c", _FRRCOMMON + command, "frr", *args]
 
 
-class ProcessSupervisor:
-    """Track child processes and shut them down in reverse spawn order on signal."""
+class Steps:
+    """Runs startup steps against the recorded signals; names the current step.
 
-    def __init__(self) -> None:
-        self._procs: list[tuple[str, subprocess.Popen]] = []
-        self._shutting_down = False
-
-    def spawn(self, name: str, argv: list[str], **kwargs) -> subprocess.Popen:
-        proc = subprocess.Popen(argv, **kwargs)
-        self._procs.append((name, proc))
-        return proc
-
-    def get(self, name: str) -> subprocess.Popen | None:
-        for proc_name, proc in self._procs:
-            if proc_name == name:
-                return proc
-        return None
-
-    def shutdown(self, reason: str) -> None:
-        if self._shutting_down:
-            return
-        self._shutting_down = True
-        click.echo(f"frr-sidecar: {reason}; terminating children", err=True)
-        # Terminate in reverse spawn order: watchfrr last,
-        # vty_bridge before, transit_watcher before that.
-        for name, proc in reversed(self._procs):
-            if proc.poll() is None:
-                click.echo(f"frr-sidecar: terminating {name} pid={proc.pid}", err=True)
-                proc.terminate()
-        # Wait up to 5s for each, then SIGKILL.
-        deadline = time.time() + 5.0
-        for name, proc in reversed(self._procs):
-            timeout = max(0.1, deadline - time.time())
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                click.echo(
-                    f"frr-sidecar: {name} did not exit in time, sending SIGKILL",
-                    err=True,
-                )
-                proc.kill()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    click.echo(f"frr-sidecar: {name} not reaped after SIGKILL", err=True)
-
-
-def reason_for(received: list[int], rc: int | None) -> str:
-    """Log line for the shutdown: why the container ends."""
-    if signal.SIGUSR1 in received or _DAEMON_LOST.exists():
-        return daemon_lost_reason(received)
-    if _STOP_SIGNALS & set(received):
-        return "stop signal received"
-    return f"watchfrr exited with code {rc}"
-
-
-def wait_bounded(watchfrr: subprocess.Popen, received: list[int]) -> int | None:
-    """Block until watchfrr exits, but never without bound.
-
-    Once a stop or a loss was requested (``received`` non-empty, including a
-    signal that arrived before watchfrr existed, or the hook's sentinel when
-    its signal never arrived), watchfrr gets TERM if still alive — the handler
-    already sent one for signals that arrived later — and is killed if it has
-    not exited ``WATCHFRR_KILL_SECONDS`` after that. Even the reap after KILL
-    is bounded: a child stuck in the kernel must not keep the container up.
+    Each step runs in its own process group. On a stop signal
+    ``StopRequestedError`` is raised at once, within one poll; the running step
+    is neither killed nor waited for (the container runtime kills it when the
+    entrypoint exits). Stop is checked before and after every step. The
+    budget is not checked here: ``expire_startup`` owns it and reads
+    ``current`` for its message.
     """
-    deadline: float | None = None
-    while True:
-        if (received or _DAEMON_LOST.exists()) and deadline is None:
-            deadline = time.monotonic() + WATCHFRR_KILL_SECONDS
-            if watchfrr.poll() is None:
-                watchfrr.terminate()
-            click.echo(
-                "frr-sidecar: stop or loss requested; waiting for watchfrr to exit", err=True
-            )
-        try:
-            watchfrr.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            pass
-        else:
-            return watchfrr.returncode
-        if deadline is not None and time.monotonic() >= deadline:
-            click.echo(
-                f"frr-sidecar: watchfrr ignored SIGTERM for {WATCHFRR_KILL_SECONDS:g}s; killing it",
-                err=True,
-            )
-            watchfrr.kill()
+
+    def __init__(self, received: list[int]) -> None:
+        self._received = received
+        self.current = "the probe server"
+        """What startup is doing now, for the budget message; ``check`` sets it."""
+
+    def _stop(self) -> None:
+        if _STOP_SIGNALS & set(self._received):
+            raise StopRequestedError
+
+    def check(self, name: str) -> None:
+        """Record ``name`` as what comes next; raise if a stop was recorded."""
+        self.current = name
+        self._stop()
+
+    def run(self, name: str, argv: Sequence[str], *, capture: bool = False) -> tuple[int, str]:
+        """Run one step; return its exit code and, with ``capture``, its stdout."""
+        self.check(name)
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE if capture else None,
+            text=True,
+            start_new_session=True,
+        )
+        while True:
             try:
-                return watchfrr.wait(timeout=WATCHFRR_KILL_SECONDS)
+                out, _ = proc.communicate(timeout=_POLL_SECONDS)
             except subprocess.TimeoutExpired:
+                if not _STOP_SIGNALS & set(self._received):
+                    continue
                 click.echo(
-                    "frr-sidecar: watchfrr not reaped after SIGKILL; exiting without it",
-                    err=True,
+                    f"frr-sidecar: abandoning startup step {name} (pid {proc.pid})", err=True
                 )
-                return None
+                raise StopRequestedError from None
+            self._stop()
+            return proc.returncode, out or ""
+
+
+def clear_run_dir() -> None:
+    """Delete the FRR run dir's contents: no pid file, socket or sentinel survives."""
+    try:
+        entries = list(_RUN_DIR.iterdir())
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
+def start_frr(steps: Steps) -> list[str]:
+    """Start every enabled daemon and apply its configuration; return the daemons.
+
+    Startup steps after the probe server, in contract order (image/README.md).
+    Raises ``StartupFailedError`` naming what failed.
+    """
+    steps.check("clearing /var/run/frr")
+    clear_run_dir()
+    rc, out = steps.run("daemon_list", frr_step(_DAEMON_LIST), capture=True)
+    lines = out.splitlines()
+    if rc != 0 or len(lines) < 3:
+        msg = f"daemon_list failed (exit {rc})"
+        raise StartupFailedError(msg)
+    enabled, disabled, known = (line.split() for line in lines[-3:])
+    multi = [d for d in enabled if "-" in d]
+    if multi:
+        msg = f"multi-instance daemons are not supported: {' '.join(multi)}"
+        raise StartupFailedError(msg)
+    unprepared = [d for d in known if d not in enabled and d not in disabled]
+    if unprepared:
+        msg = f"daemon_prep failed for {' '.join(unprepared)}"
+        raise StartupFailedError(msg)
+    if not _FRR_CONF.is_file():
+        msg = f"{_FRR_CONF} is missing"
+        raise StartupFailedError(msg)
+    for daemon in enabled:
+        rc, _ = steps.run(f"daemon_start {daemon}", frr_step('daemon_start --all "$1"', daemon))
+        if rc != 0:
+            msg = f"daemon_start {daemon} exited {rc}"
+            raise StartupFailedError(msg)
+    for daemon in enabled:
+        rc, _ = steps.run(f"vtysh -b -d {daemon}", frr_step('vtysh_b "$1"', daemon))
+        if rc != 0:
+            msg = f"vtysh -b -d {daemon} exited {rc}"
+            raise StartupFailedError(msg)
+    return enabled
+
+
+def spawn(name: str, argv: list[str], env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
+    """Start one child; it is never signalled or waited for at the end (README "Shutdown")."""
+    proc = subprocess.Popen(argv, env=env)
+    click.echo(f"frr-sidecar: started {name} pid={proc.pid}", err=True)
+    return proc
+
+
+def wait_for_end(watchfrr: subprocess.Popen[bytes], received: list[int]) -> int | None:
+    """Supervise until the container must end; drop readiness; return watchfrr's code.
+
+    The end is a recorded signal (the hook's SIGUSR1, SIGTERM, SIGINT), the
+    hook's sentinel, or watchfrr's own exit. watchfrr's code is polled here:
+    if it had exited, that is the outcome even when a TERM arrived meanwhile.
+    ``None`` while it runs.
+    """
+    while not received and not _DAEMON_LOST.exists():
+        try:
+            watchfrr.wait(timeout=_POLL_SECONDS)
+        except subprocess.TimeoutExpired:
+            continue
+        break
+    liveness.state.ending()
+    return watchfrr.poll()
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """Why the container ends: ``kind`` is one of the four documented kinds."""
+
+    kind: str
+    detail: str
+
+    @property
+    def code(self) -> int:
+        """Exit code: 0 for an orderly stop, 1 otherwise."""
+        return 0 if self.kind == STOPPED else 1
+
+    @property
+    def message(self) -> str:
+        """``<kind>: <detail>``, the termination message."""
+        return f"{self.kind}: {self.detail}"
+
+
+def _lost_daemon() -> str | None:
+    """The daemon named in the hook's sentinel; ``None`` without a sentinel."""
+    if not _DAEMON_LOST.exists():
+        return None
+    try:
+        lines = _DAEMON_LOST.read_text().split()
+    except OSError as exc:
+        click.echo(f"frr-sidecar: cannot read {_DAEMON_LOST}: {exc}", err=True)
+        return "unknown daemon (unreadable sentinel)"
+    return lines[0][:64] if lines else "unknown daemon (empty sentinel)"
+
+
+def outcome(received: list[int], startup_error: str | None, watchfrr_rc: int | None) -> Outcome:
+    """Decide the container's end from the final state, right before the exit.
+
+    Precedence: a lost daemon (sentinel or SIGUSR1), a startup failure,
+    watchfrr's own exit, an orderly stop.
+    """
+    lost = _lost_daemon()
+    if lost is not None or signal.SIGUSR1 in received:
+        return Outcome(DAEMON_LOST, lost or "unknown daemon (SIGUSR1 without sentinel)")
+    if startup_error is not None:
+        return Outcome(STARTUP_FAILED, startup_error)
+    if watchfrr_rc is not None:
+        return Outcome(WATCHFRR_EXITED, f"code {watchfrr_rc}")
+    stops = [signal.Signals(s).name for s in received if s in _STOP_SIGNALS]
+    return Outcome(STOPPED, stops[0] if stops else "unknown")
+
+
+def expire_startup(state: liveness.Liveness, steps: Steps) -> None:
+    """The startup budget timer: unless the main thread settled first, exit 1 now.
+
+    Runs once, ``liveness.STARTUP_SECONDS`` after the entrypoint's start, in
+    its own thread, so a main thread blocked anywhere (a step, a file read)
+    cannot delay it. ``state.expire`` decides under the lock that also guards
+    ``startup_ended`` and ``end``; once it won, the main thread can neither
+    end startup nor write another outcome (``_await_budget_exit``). Each
+    report is best effort against I/O errors (a broken stderr); the exit
+    follows whatever they raise.
+    """
+    if not state.expire():
+        return
+    try:
+        detail = f"startup budget of {liveness.STARTUP_SECONDS}s exhausted at {steps.current}"
+        message = f"{STARTUP_FAILED}: {detail}"
+        with contextlib.suppress(OSError):
+            click.echo(f"frr-sidecar: {message}; exiting 1", err=True)
+        with contextlib.suppress(OSError):
+            write_termination_message(message)
+    finally:
+        os._exit(1)
+
+
+def _await_budget_exit(budget: threading.Timer) -> NoReturn:
+    """The budget won: its timer owns the outcome and ends the process."""
+    budget.join()
+    os._exit(1)  # not reached: expire_startup always ends in os._exit(1)
+
+
+def write_termination_message(message: str) -> None:
+    """Best effort: the kubelet reads it as ``lastState.terminated.message``."""
+    try:
+        _TERMINATION_LOG.write_text(message)
+    except OSError as exc:
+        click.echo(f"frr-sidecar: cannot write {_TERMINATION_LOG}: {exc}", err=True)
+
+
+def prepare(steps: Steps, *, skip_render: bool) -> None:
+    """Startup step 2: resolve the backbone address, render, copy and validate."""
+    backbone_ip = get_backbone_ip(steps)
+    os.environ["BACKBONE_IP"] = backbone_ip
+    click.echo(f"frr-sidecar: BACKBONE_IP={backbone_ip}", err=True)
+    if not skip_render:
+        steps.check("rendering")
+        render_and_write_frr_conf()
+        copy_vtysh_conf_if_present()
+        copy_daemons_if_present()
+        validate_frr_conf(steps)
+    steps.check("the end of rendering")
 
 
 @click.command()
@@ -259,69 +380,70 @@ def wait_bounded(watchfrr: subprocess.Popen, received: list[int]) -> int | None:
 )
 def main(skip_render: bool, validate_only: bool) -> None:
     """garuda-frr-entrypoint: container entry orchestrator."""
-    # Stage 1: BACKBONE_IP discovery + export for downstream.
-    backbone_ip = get_backbone_ip()
-    os.environ["BACKBONE_IP"] = backbone_ip
-    click.echo(f"frr-sidecar: BACKBONE_IP={backbone_ip}", err=True)
-
-    # Stage 2: Render + validate.
-    if not skip_render:
-        render_and_write_frr_conf()
-        copy_vtysh_conf_if_present()
-        copy_daemons_if_present()
-        validate_frr_conf()
-
-    if validate_only:
-        click.echo("frr-sidecar: validate-only mode, exiting after validation", err=True)
-        sys.exit(0)
-
-    # Stage 3: Process supervisor + signal handlers. Handlers only record the
-    # event and make watchfrr exit; the main thread does the rest after
-    # watchfrr.wait() returns (never shutdown() or sys.exit() from a handler:
-    # that re-enters Popen.wait() while the main thread is inside it).
-    supervisor = ProcessSupervisor()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     received: list[int] = []
 
-    def handle_signal(signum: int, _frame: object) -> None:
+    def record(signum: int, _frame: FrameType | None) -> None:
         received.append(signum)
-        proc = supervisor.get("watchfrr")
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
+        liveness.state.ending()
 
-    signal.signal(signal.SIGUSR1, handle_signal)
-    signal.signal(signal.SIGTERM, handle_signal)
-    signal.signal(signal.SIGINT, handle_signal)
+    for signum in (signal.SIGUSR1, signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, record)
 
-    # Stage 4: Spawn children in order: transit_watcher (if PBR enabled),
-    # vty_bridge, watchfrr (supervises the FRR daemons).
-    if os.environ.get("PBR_TRANSIT_TAG"):
-        supervisor.spawn("transit_watcher", ["garuda-transit-watcher"])
-    supervisor.spawn("vty_bridge", ["garuda-vty-bridge"])
-    # The restart hook (run by watchfrr) signals this pid. It must not assume
-    # PID 1: with shareProcessNamespace (Firezone) PID 1 is `pause`, and USR1
-    # would tear down the whole pod sandbox.
-    watchfrr = supervisor.spawn(
-        "watchfrr",
-        ["/bin/bash", "-c", _WATCHFRR],
-        env={**os.environ, "GARUDA_FRR_ENTRYPOINT_PID": str(os.getpid())},
-    )
+    steps = Steps(received)
+    budget = threading.Timer(liveness.STARTUP_SECONDS, expire_startup, args=(liveness.state, steps))
+    budget.daemon = True
+    budget.start()
+    if not validate_only:
+        probes.start()
 
-    # The addresses in frr.conf (border alias) are installed by zebra after it
-    # starts; announcing them before that is a no-op, so the thread polls first.
-    garp.start(Path("/etc/frr/frr.conf").read_text())
-
-    # Stage 5: Wait for the supervisor (watchfrr supervises FRR daemons). A
-    # signal that arrived before watchfrr existed is acted on in wait_bounded.
-    # Other children should outlive only as long as watchfrr does;
-    # if watchfrr exits, we shut down. Never without bound (wait_bounded).
-    rc = wait_bounded(watchfrr, received)
-    # Cleanup first, then the exit decision from the final state: the hook may
-    # still deliver SIGUSR1 or write the sentinel while the children terminate.
-    reason = reason_for(received, rc)
-    click.echo(f"frr-sidecar: {reason}; shutting down children", err=True)
-    supervisor.shutdown(reason)
-    daemon_lost = signal.SIGUSR1 in received or _DAEMON_LOST.exists()
-    stopping = daemon_lost or bool(_STOP_SIGNALS & set(received))
-    code = exit_code(rc, daemon_lost, stopping)
-    click.echo(f"frr-sidecar: exiting {code}", err=True)
-    sys.exit(code)
+    startup_error: str | None = None
+    watchfrr_rc: int | None = None
+    try:
+        prepare(steps, skip_render=skip_render)
+        if validate_only:
+            click.echo("frr-sidecar: validate-only mode, exiting after validation", err=True)
+            sys.exit(0)
+        if os.environ.get("PBR_TRANSIT_TAG"):
+            spawn("transit_watcher", ["garuda-transit-watcher"])
+        spawn("vty_bridge", ["garuda-vty-bridge"])
+        daemons = start_frr(steps)
+        steps.check("the watchfrr spawn")
+        conf = _FRR_CONF.read_text()
+        watchfrr = spawn(
+            "watchfrr",
+            [
+                _WATCHFRR,
+                "--min-restart-interval",
+                "5",
+                "-r",
+                f"{_HOOK} %s {_DAEMON_LOST}",
+                *daemons,
+            ],
+            env={**os.environ, "GARUDA_FRR_ENTRYPOINT_PID": str(os.getpid())},
+        )
+        if not liveness.state.startup_ended(daemons):
+            _await_budget_exit(budget)
+        click.echo("frr-sidecar: startup ended", err=True)
+        garp.start(conf)
+    except StopRequestedError:
+        click.echo("frr-sidecar: stop requested during startup", err=True)
+    except StartupFailedError as exc:
+        startup_error = str(exc)
+        click.echo(f"frr-sidecar: startup failed: {exc}", err=True)
+    except Exception as exc:
+        # Any other error (an unreadable or undecodable profile file, ...) still
+        # takes the outcome path with a termination message (README "Startup").
+        startup_error = f"{type(exc).__name__}: {exc}"
+        logging.getLogger(__name__).exception("frr-sidecar: startup failed")
+    else:
+        watchfrr_rc = wait_for_end(watchfrr, received)
+    finally:
+        budget.cancel()
+    # No cleanup: the runtime kills every process left in the container (README "Shutdown").
+    if not liveness.state.end():
+        _await_budget_exit(budget)
+    result = outcome(received, startup_error, watchfrr_rc)
+    click.echo(f"frr-sidecar: {result.message}; exiting {result.code}", err=True)
+    write_termination_message(result.message)
+    sys.exit(result.code)

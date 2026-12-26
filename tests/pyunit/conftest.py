@@ -26,24 +26,6 @@ if _frr_image_src_str not in sys.path:
     sys.path.insert(0, _frr_image_src_str)
 
 
-@pytest.fixture(autouse=True)
-def all_up_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Point ``liveness.ALL_UP_MARKER`` at a tmp file and create it.
-
-    Every test sees "startup complete" unless it deletes the file: the
-    default path is the container's ``/var/run/frr``, and the startup rule
-    (``livez`` fails 5 min after checker start without the marker) must not
-    leak into tests written before it. Tests of the startup rule itself
-    unlink it.
-    """
-    import garuda_frr.liveness as liveness
-
-    marker = tmp_path / "garuda-all-up"
-    marker.touch()
-    monkeypatch.setattr(liveness, "ALL_UP_MARKER", marker)
-    return marker
-
-
 # ---------------------------------------------------------------------------
 # Shared fixture: subprocess.CompletedProcess factory
 # ---------------------------------------------------------------------------

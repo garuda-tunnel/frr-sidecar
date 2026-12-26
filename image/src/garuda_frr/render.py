@@ -302,6 +302,19 @@ def load_raw_config(raw_mount: str) -> str | None:
     return None
 
 
+class RenderError(Exception):
+    """The configuration cannot be rendered; the message says why."""
+
+
+def _render_or_exit() -> str:
+    """``render_all_from_env`` for the CLIs: a ``RenderError`` is FATAL, exit 1."""
+    try:
+        return render_all_from_env()
+    except RenderError as exc:
+        print(f"FATAL: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def render_all_from_env() -> str:
     """Render FRR config from environment and return as string.
 
@@ -310,7 +323,7 @@ def render_all_from_env() -> str:
       - Annotation value (from intent file) takes precedence over env var.
       - Env var is used as fallback when annotation key is absent.
 
-    Raises SystemExit(1) on fatal errors (missing template, validation failure).
+    Raises ``RenderError`` on fatal errors (missing template, validation failure).
     """
     profile_mount = os.environ.get("PROFILE_MOUNT", _DEFAULT_PROFILE_MOUNT)
     intent_mount = os.environ.get("INTENT_MOUNT", _DEFAULT_INTENT_MOUNT)
@@ -330,12 +343,11 @@ def render_all_from_env() -> str:
         raw_config = load_raw_config(raw_mount)
         if raw_config is not None:
             return raw_config
-        print(
-            "FATAL: frr-mode=raw but RAW_MOUNT has no frr.conf. "
-            "Fix the raw ConfigMap and trigger a rolling update.",
-            file=sys.stderr,
+        msg = (
+            "frr-mode=raw but RAW_MOUNT has no frr.conf. "
+            "Fix the raw ConfigMap and trigger a rolling update."
         )
-        sys.exit(1)
+        raise RenderError(msg)
 
     # --- Resolve config values: annotation > env var ---
     router_id = annotations.get("net.garuda-tunnel/router-id") or os.environ.get(
@@ -371,18 +383,16 @@ def render_all_from_env() -> str:
         validate_interfaces(passive_interfaces)
         validate_redistribute(redistribute)
     except ValueError as exc:
-        print(f"FATAL: {exc}", file=sys.stderr)
-        sys.exit(1)
+        raise RenderError(str(exc)) from exc
 
     # --- Load profile template ---
     template_file = Path(profile_mount) / "frr.conf.tmpl"
     if not template_file.exists():
-        print(
-            f"FATAL: profile template not found at {template_file}. "
-            "Ensure the garuda-profile ConfigMap is mounted at PROFILE_MOUNT.",
-            file=sys.stderr,
+        msg = (
+            f"profile template not found at {template_file}. "
+            "Ensure the garuda-profile ConfigMap is mounted at PROFILE_MOUNT."
         )
-        sys.exit(1)
+        raise RenderError(msg)
     template = template_file.read_text()
 
     # --- Render ---
@@ -402,11 +412,12 @@ def render_all_from_env() -> str:
 
 
 def main() -> None:
-    """Render FRR config to stdout.
+    """Render FRR config to stdout from the environment alone.
 
-    Called by garuda-frr-render CLI entry point or directly for testing.
+    Not the installed command: ``garuda-frr-render`` runs :func:`cli`
+    (pyproject ``[project.scripts]``), which resolves its options first.
     """
-    config = render_all_from_env()
+    config = _render_or_exit()
     print(config, end="")
 
 
@@ -453,14 +464,13 @@ def cli(
     print_only: bool,
 ) -> None:
     """garuda-frr-render: render frr.conf from profile template and intent annotations."""
-    import os as _os
+    # Click already fell back to the environment; assign so an explicit option wins.
+    os.environ["PROFILE_MOUNT"] = profile_mount
+    os.environ["INTENT_MOUNT"] = intent_mount
+    os.environ["EXTRA_MOUNT"] = extra_mount
+    os.environ["RAW_MOUNT"] = raw_mount
 
-    _os.environ.setdefault("PROFILE_MOUNT", profile_mount)
-    _os.environ.setdefault("INTENT_MOUNT", intent_mount)
-    _os.environ.setdefault("EXTRA_MOUNT", extra_mount)
-    _os.environ.setdefault("RAW_MOUNT", raw_mount)
-
-    config = render_all_from_env()
+    config = _render_or_exit()
     if print_only:
         click.echo(config, nl=False)
     else:

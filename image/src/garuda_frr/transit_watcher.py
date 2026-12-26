@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import time
+from typing import Any
 
 import click
 
@@ -48,7 +49,7 @@ _FR_ACT_TO_TBL = 1
 _RULE_PRIORITY = 29000
 
 
-def find_transit_providers(external_db: dict, tag: int) -> list[str]:
+def find_transit_providers(external_db: dict[str, Any], tag: int) -> list[str]:
     """Extract advertising routers from External LSAs matching the given tag.
 
     Args:
@@ -68,7 +69,7 @@ def find_transit_providers(external_db: dict, tag: int) -> list[str]:
     return providers
 
 
-def resolve_nexthops(advertising_routers: list[str], neighbor_db: dict) -> list[str]:
+def resolve_nexthops(advertising_routers: list[str], neighbor_db: dict[str, Any]) -> list[str]:
     """Resolve advertising router IDs to backbone interface addresses.
 
     Args:
@@ -91,7 +92,7 @@ def resolve_nexthops(advertising_routers: list[str], neighbor_db: dict) -> list[
 
 
 def resolve_nexthops_from_ospf_routes(
-    advertising_routers: list[str], ospf_route_db: dict
+    advertising_routers: list[str], ospf_route_db: dict[str, Any]
 ) -> list[str]:
     """Resolve advertising router IDs through the OSPF route table.
 
@@ -114,7 +115,7 @@ def resolve_nexthops_from_ospf_routes(
     return sorted(set(nexthops))
 
 
-def resolve_default_nexthops_from_ospf_routes(ospf_route_db: dict) -> list[str]:
+def resolve_default_nexthops_from_ospf_routes(ospf_route_db: dict[str, Any]) -> list[str]:
     """Resolve the selected OSPF default route through direct backbone next-hops.
 
     First-line fallback: use the already-selected OSPF default route
@@ -194,7 +195,7 @@ def reconcile_route(
     log.info("route reconciled: %s -> %s (table %d)", installed, desired, table)
 
 
-def _rule_matches(rule: object, iface: str, table: int) -> bool:
+def _rule_matches(rule: Any, iface: str, table: int) -> bool:
     """Return True if the given pyroute2 rule matches iface and table.
 
     Args:
@@ -206,8 +207,8 @@ def _rule_matches(rule: object, iface: str, table: int) -> bool:
         True if rule action is FR_ACT_TO_TBL (1), FRA_IIFNAME equals iface,
         and FRA_TABLE equals table.
     """
-    attrs = dict(rule.get("attrs", []))  # type: ignore[union-attr]
-    action = rule.get("action")  # type: ignore[union-attr]
+    attrs = dict(rule.get("attrs", []))
+    action = rule.get("action")
     # pyroute2 returns action as integer (1 = FR_ACT_TO_TBL) or string
     action_match = action in (_FR_ACT_TO_TBL, "FR_ACT_TO_TBL")
     return (

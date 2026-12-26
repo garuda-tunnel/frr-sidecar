@@ -50,7 +50,7 @@ default-information emission point at the same border-egress prefix,
 so FRR consolidates the two and the route-map tag survives.
 
 The consumer watcher
-(modules/frr-sidecar/image/transit_watcher.py) keeps
+(image/src/garuda_frr/transit_watcher.py) keeps
 a defense-in-depth fallback chain (direct neighbor → selected OSPF
 default route → tagged ASBR via backbone) so that any future regression
 in the provider-side tagging is contained at the consumer layer.

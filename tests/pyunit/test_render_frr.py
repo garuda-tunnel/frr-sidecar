@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 
 import pytest
+from click.testing import CliRunner
 
 import garuda_frr.render as render_frr
 
@@ -385,6 +386,30 @@ def test_main_tier3_raw_bypasses_template(profile_dir_builder, monkeypatch, caps
     assert "fully raw frr config" in out
     # template markers must not appear
     assert "${ROUTER_ID}" not in out
+
+
+@pytest.mark.parametrize("env_profile", [True, False], ids=["env-set", "env-unset"])
+def test_installed_command_explicit_profile_mount_wins_over_env(tmp_path, monkeypatch, env_profile):
+    """Regression (!38 note 52450): ``cli`` (the garuda-frr-render script) kept a
+    pre-existing PROFILE_MOUNT over an explicit --profile-mount, so an explicit
+    path silently rendered the wrong profile. The flag must win, with or without
+    the variable set."""
+    for name in ("env", "flag"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "frr.conf.tmpl").write_text(f"hostname {name}\n")
+    for var in ("PROFILE_MOUNT", "INTENT_MOUNT", "EXTRA_MOUNT", "RAW_MOUNT"):
+        monkeypatch.delenv(var, raising=False)
+    if env_profile:
+        monkeypatch.setenv("PROFILE_MOUNT", str(tmp_path / "env"))
+    monkeypatch.setenv("OSPF_ROUTER_ID", "192.0.2.1")
+    absent = str(tmp_path / "absent")
+    args = ["--profile-mount", str(tmp_path / "flag"), "--intent-mount", absent]
+    args += ["--extra-mount", absent, "--raw-mount", absent, "--print-only"]
+
+    result = CliRunner().invoke(render_frr.cli, args)
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "hostname flag\n"
 
 
 # ---------------------------------------------------------------------------

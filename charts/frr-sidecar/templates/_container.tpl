@@ -22,18 +22,13 @@ Required dict keys:
               only frr-source) do not get broken volume references.
               Phase 3+ MAP-aware consumers set injected=true.
 
-Probes (port 9179, 0.0.0.0 bind — kubelet reachable; served from a cached
-verdict, never a per-request vtysh call):
-  - readinessProbe /readyz: FRR started and the config was applied.
-  - livenessProbe /livez: fails only on positive evidence that the local
-    control plane is broken (ospfd/zebra disagreement, vtysh hang, startup
-    that never completed) — never on neighbors or adjacency. See
-    image/src/garuda_frr/liveness.py. timeoutSeconds 5 x failureThreshold 6
-    x periodSeconds 10: even the cached answer can be slow on a CPU-starved
-    node, and a false liveness failure there restarts the pod (60 s window).
+Probes (port 9179, 0.0.0.0 bind, kubelet reachable): readinessProbe /readyz
+and livenessProbe /livez. Their contract, and the reason for the liveness
+timing, are in image/README.md of the frr-sidecar repository ("FRR
+lifecycle" and "Privileges").
   The old /health on 127.0.0.1:7890 is NOT a valid kubelet probe target.
   - Env vars OSPF_INTERFACES, REDISTRIBUTE, OSPF_ROUTER_ID, PROFILE, BACKBONE_IP
-    are passed through from .ospf dict for render_frr.py.
+    are passed through from .ospf dict for the renderer (garuda_frr.render).
   - volumeMounts for /etc/garuda/profile and /etc/garuda/intent are gated on
     injected=true (MAP-aware consumers only — see injected key above).
   - Legacy frr-source mount retained for backwards compat during Phase 5 transition.
@@ -75,7 +70,7 @@ is rewritten by the release job from a marker in templates/_image.tpl.
   volumeMounts:
     {{- if .injected }}
     {{- /* MAP-injected volumes: only present when Kyverno MutatingPolicy has added them */}}
-    {{- /* mountPath values must match render_frr.py defaults — see image/render_frr.py _DEFAULT_*_MOUNT */}}
+    {{- /* mountPath values must match the renderer defaults — see image/src/garuda_frr/render.py _DEFAULT_*_MOUNT */}}
     - name: garuda-profile
       mountPath: /etc/garuda/profile
       readOnly: true
@@ -95,14 +90,16 @@ is rewritten by the release job from a marker in templates/_image.tpl.
       path: /readyz
       port: 9179
     initialDelaySeconds: 5
-    periodSeconds: 10
+    periodSeconds: 20
+    timeoutSeconds: 10
+    failureThreshold: 3
   livenessProbe:
     httpGet:
       path: /livez
       port: 9179
     initialDelaySeconds: 30
-    periodSeconds: 10
-    timeoutSeconds: 5
-    failureThreshold: 6
+    periodSeconds: 20
+    timeoutSeconds: 10
+    failureThreshold: 3
 {{- end -}}
 {{- end }}

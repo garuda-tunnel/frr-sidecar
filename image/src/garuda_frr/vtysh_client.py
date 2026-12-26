@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from typing import Any
 
 _DEFAULT_TIMEOUT = 5.0
 
@@ -18,15 +19,17 @@ class VtyshError(RuntimeError):
 
 
 def vtysh_run(
-    command: str, timeout: float = _DEFAULT_TIMEOUT
-) -> subprocess.CompletedProcess:
+    command: str, timeout: float = _DEFAULT_TIMEOUT, daemon: str | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run a vtysh command, return the completed process verbatim.
 
-    Raises OSError when vtysh cannot be executed, subprocess.TimeoutExpired
-    when the command does not complete within ``timeout`` seconds.
+    With ``daemon`` vtysh connects to that daemon only (``-d``) and exits
+    non-zero when it cannot. Raises OSError when vtysh cannot be executed,
+    subprocess.TimeoutExpired when the command does not complete within
+    ``timeout`` seconds (vtysh is then killed and reaped).
     """
     return subprocess.run(
-        ["vtysh", "-c", command],
+        ["vtysh", *(["-d", daemon] if daemon else []), "-c", command],
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -34,7 +37,7 @@ def vtysh_run(
     )
 
 
-def vtysh_json(command: str, timeout: float = _DEFAULT_TIMEOUT) -> dict:
+def vtysh_json(command: str, timeout: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
     """Run a vtysh command and parse its stdout as JSON.
 
     Raises:
@@ -48,8 +51,11 @@ def vtysh_json(command: str, timeout: float = _DEFAULT_TIMEOUT) -> dict:
             f"stderr={result.stderr!r}"
         )
     try:
-        return json.loads(result.stdout)
+        parsed = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
         raise VtyshError(
             f"vtysh returned non-JSON output for command={command!r}: {exc}"
         ) from exc
+    if not isinstance(parsed, dict):
+        raise VtyshError(f"vtysh returned a JSON {type(parsed).__name__} for command={command!r}")
+    return parsed

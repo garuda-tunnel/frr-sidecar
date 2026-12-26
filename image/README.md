@@ -2,15 +2,14 @@
 
 [Dockerfile](Dockerfile) installs `garuda_frr` from [src/](src/garuda_frr)
 using [pyproject.toml](pyproject.toml). Its entrypoint is
-`garuda-frr-entrypoint`. The standalone Python files directly under `image/`
-are not copied into the image.
+`garuda-frr-entrypoint`.
 
 ## Startup and rendering
 
 [entrypoint.py](src/garuda_frr/entrypoint.py) resolves the `backbone` address,
 renders `/etc/frr/frr.conf` and validates it with `vtysh -CC`. It copies
-`daemons` from the profile mount when present, then starts the HTTP bridge
-and FRR supervisor. `PBR_TRANSIT_TAG` additionally enables the transit watcher.
+`daemons` from the profile mount when present, then runs the FRR lifecycle
+below. `PBR_TRANSIT_TAG` additionally enables the transit watcher.
 Missing backbone data or invalid FRR configuration fails startup.
 
 [render.py](src/garuda_frr/render.py) reads a profile template from
@@ -21,72 +20,164 @@ interface list. `EXTRA_MOUNT` snippets extend the rendered configuration;
 `frr-mode=raw` requires `RAW_MOUNT/frr.conf` and bypasses template rendering.
 See the renderer's module documentation for the supported fields and paths.
 
-SIGTERM and SIGINT terminate managed child processes in reverse spawn order
-and exit successfully. Unexpected FRR supervisor exit propagates its exit
-status after child cleanup.
+## FRR lifecycle
 
-## Fail fast: any restart request after startup ends the container
+This section is the lifecycle contract; the code refers to it. The
+entrypoint owns every transition. An in-place restart is never used: after a
+zebra crash it left new and old daemons side by side, ospfd with 12 routes,
+zebra with 3, and the pod Ready (garuda/frr-sidecar#26). A container restart
+costs the same disruption and is always clean.
 
-The entrypoint runs `watchfrr` itself with the restart hook
-[watchfrr-restart.sh](watchfrr-restart.sh) instead of the image's
-`docker-start`. watchfrr calls the hook once to start FRR and again whenever a
-daemon goes down or stops answering its pings. An in-place restart left the
-container half dead in production: after a zebra crash the new mgmtd, ospfd
-and staticd could not lock their pid files while the old ones kept running,
-ospfd held 12 routes, zebra installed 3, and the pod stayed Ready
-(garuda/frr-sidecar#26). Restarting a hung zebra alone reproduces exactly
-that state (new zebra, old ospfd), and a container restart costs the same
-disruption and is always clean. So the hook has three outcomes:
+**Startup** has a budget of 120 s from the entrypoint's start
+(`liveness.STARTUP_SECONDS`, a constant). In order:
 
-- the first call, named `all`, claims startup with an exclusive create
-  (`garuda-started`) and runs upstream's `watchfrr.sh restart all`; a call with
-  any other name never starts FRR, claim or not;
-- a later call while startup is not complete (no `garuda-all-up` yet) runs
-  upstream's in-place restart, `watchfrr.sh restart <name>`, with the name
-  watchfrr asked for: this is what watchfrr itself asks for while the daemons
-  come up, about 5 s after the container starts on a slow node. Ending the
-  container there was a startup race that could loop into CrashLoopBackOff;
-- a later call once startup is complete, whatever the daemon name or the
-  reason (dead or unresponsive), writes `garuda-daemon-lost`, logs, and sends
-  `SIGUSR1` to the entrypoint pid, passed down in `GARUDA_FRR_ENTRYPOINT_PID`.
-  The hook never assumes PID 1 is the entrypoint: with `shareProcessNamespace:`
-  true (Firezone) PID 1 is `pause`, and USR1's default action would tear down
-  the whole sandbox. If the variable is missing or not a pid, the hook signals
-  nothing else — it writes the sentinel and terminates its parent (watchfrr,
-  which forks the hook directly), and the entrypoint still exits 1 from the
-  sentinel once `watchfrr` has ended.
+1. start the probe server on `0.0.0.0:9179`;
+2. resolve the `backbone` address, render, copy the profile files and
+   validate `frr.conf` with `vtysh -CC` (above), then spawn the vty bridge
+   (and the transit watcher);
+3. delete the contents of `/var/run/frr`, so no pid file, socket or sentinel
+   of an earlier container survives;
+4. source upstream `frrcommon.sh` and run `daemon_list enabled_daemons
+   disabled_daemons`. These are upstream's own caller names (`all_stop`):
+   `daemon_list` declares locals `enabled` and `disabled`, so those names
+   come back empty. A daemon of `$DAEMONS` in neither list failed
+   `daemon_prep` (for example a missing binary): exit 1 naming it.
+   Multi-instance entries are not supported: exit 1;
+5. exit 1 if `/etc/frr/frr.conf` is missing (`vtysh_b` would skip it with
+   success);
+6. `daemon_start --all <d>` for each enabled daemon;
+7. `vtysh_b <d>` (`vtysh -b -d <d>`) for each enabled daemon: with `-d`
+   vtysh connects to that daemon only and fails when it cannot, so this one
+   call proves the daemon answers and applies its part of the integrated
+   configuration. Any non-zero exit: exit 1;
+8. spawn `watchfrr` with the restart hook. **Startup ends at this spawn.**
 
-Startup is complete when watchfrr has seen every daemon it supervises Up in
-one check of `show watchfrr` (plain text; 10.7.1 has no JSON form) and that
-check reports no restart in progress (neither the global one nor a daemon's
-`restart running, pid N` / `restarting in N seconds` line). The liveness
-checker in [liveness.py](src/garuda_frr/liveness.py) runs that command every
-2 s until then and writes `$V_PATH/garuda-all-up` once; the hook only reads
-it. The restart the hook runs *is* the restart `show watchfrr` reports, so the
-marker and a running hook are mutually exclusive: a hook forked during
-startup can never find the marker under it. A `show watchfrr` that fails,
-times out (vtysh blocks on a stopped daemon) or reports any daemon
-Init/Down/Connecting/Unresponsive leaves the marker absent; a daemon marked
-`Ignoring Timeout` counts as Up. Startup that never completes fails liveness
-after 5 minutes, counted from the checker's start and evaluated when the probe
-asks (below), so the kubelet restarts the container instead of leaving it in
-the in-place branch forever.
+The budget is one timer, started first, and the only owner of the
+deadline. When it fires before startup ended, the entrypoint writes
+`startup failed: startup budget of 120s exhausted at <step>` and exits 1 at
+once, whatever the main thread is doing: a step, or blocking I/O outside one
+(a profile read, the config write). The end of startup (step 8) and the
+timer decide under one lock, so exactly one of them wins: a startup that
+ended first is never ended by the timer, and once the timer won no Ready
+and no other outcome follow. The main thread's own end (a failure or a
+stop) takes the same lock, which is only held while the outcome is decided.
+The timer's exit does not depend on its diagnostics: a write to stderr or of
+the termination message that raises is skipped and the exit still follows.
 
-The entrypoint's signal handlers only record the event and forward SIGTERM to
-watchfrr. The main thread waits for watchfrr with a bound: once a stop or a
-loss was requested (also one that arrived before watchfrr existed), watchfrr
-gets SIGTERM and, if it is still running 10 s later, SIGKILL — the container
-never hangs on a stuck watchfrr. After cleanup it picks one exit code from the
-final state: daemon lost (SIGUSR1 seen at any time, or the sentinel file
-present — its content only decorates the log, an unreadable sentinel counts
-too) → 1, even if a stop signal also arrived; orderly stop (SIGTERM/SIGINT)
-→ 0; otherwise watchfrr's own code. A `docker stop` therefore exits 0 within
-the grace period.
+Limit: a write that *blocks* instead of raising (stderr a full pipe that
+nobody reads) holds the timer before its exit. The phase is already ENDING,
+so both probes answer 503 and a configured kubelet still restarts the
+container; the 120 s exit itself follows only once the write returns. Under
+Kubernetes the container's stderr is read by the runtime, so this needs a
+stalled log pipeline.
 
-A dead daemon is noticed at watchfrr's 5 s poll; a hung one after its ping
-timeout (90 s by default). zebra, mgmtd and staticd always run in this image
-(FRR forces them on); the profile `daemons` file adds the rest, typically
-`ospfd=yes`.
+Each external step runs in its own process group. A stop (SIGTERM or
+SIGINT) is checked before and after every step, every 0.2 s while a step
+runs, and right before the watchfrr spawn, which never happens after it;
+startup then exits 0 within 0.2 s. A stop during blocking I/O outside a step
+is seen when that I/O returns; until then the timer bounds startup. Neither
+waits for the running step (see Shutdown). Every failure of steps 2-8 takes
+the same path with a termination message (below), any unexpected exception
+included (for example an undecodable profile file:
+`startup failed: UnicodeDecodeError: ...`).
+
+**Daemon loss.** watchfrr calls [watchfrr-restart.sh](watchfrr-restart.sh)
+when a daemon goes down (noticed within its 5 s poll) or stops answering
+(after its 90 s default timeout), and for a daemon that is already down when
+watchfrr starts. Since startup never uses the restart command, every call is
+a loss: the hook writes the name watchfrr passes to
+`/var/run/frr/garuda-daemon-lost`, then sends SIGUSR1 to the entrypoint pid
+it gets in `GARUDA_FRR_ENTRYPOINT_PID`. The name is the daemon's, or `all`
+when zebra is lost: watchfrr answers a zebra loss with its global restart,
+which it names `all` (`try_restart` in `watchfrr/watchfrr.c`).
+
+The sentinel is the channel: the entrypoint polls for it every 0.2 s. The
+signal only wakes it early (and drops readiness at once). The hook never
+assumes PID 1 is the entrypoint: with `shareProcessNamespace: true`
+(Firezone) PID 1 is `pause`, and SIGUSR1 would end the whole sandbox. It
+signals no pid it cannot verify: without a usable pid it signals nothing.
+When the write or the signal fails it still does the other and exits
+non-zero. watchfrr and so the hook run as root, like the entrypoint (watchfrr
+does no privilege separation), so the signal needs no `CAP_KILL`.
+
+**Shutdown.** The sidecar never stops the FRR daemons and never waits for a
+process on the way out. Once the end is decided (a startup failure or stop,
+the hook's signal or sentinel, watchfrr's own exit, SIGTERM/SIGINT) the
+entrypoint decides the outcome, writes the termination message, logs it and
+exits; the container runtime kills every process left in the container.
+containerd's shim does this when the container's init process exits
+(`handleInitExit`: `ShouldKillAllOnExit`, then `KillAll`), also when the pod
+shares its PID namespace (Firezone); without a shared namespace the PID
+namespace teardown does the same. The sidecar could not do it itself: the
+container has no `CAP_KILL` (Privileges, below) and the daemons run as user
+`frr`. watchfrr's exit status is taken before the outcome is decided. Signal
+handlers record the signal and drop readiness; the main thread acts.
+
+**Outcome.** Right before the exit one decision gives the exit code and the
+reason, in this precedence:
+
+| Kind | When | Exit |
+|---|---|---|
+| `daemon lost` | the sentinel exists or SIGUSR1 arrived | 1 |
+| `startup failed` | a startup step failed or the budget ran out | 1 |
+| `watchfrr exited` | watchfrr exited by itself, whatever its code | 1 |
+| `stopped` | SIGTERM or SIGINT | 0 |
+
+The reason is logged and written to `/dev/termination-log` (Kubernetes'
+default `terminationMessagePath`) as `<kind>: <detail>`, for example
+`daemon lost: ospfd`, `daemon lost: all` (zebra, see above),
+`startup failed: vtysh -b -d ospfd exited 1`, `watchfrr exited: code 0` or
+`stopped: SIGTERM`. The kubelet reports it as
+`lastState.terminated.message`. The write is best effort: an unwritable path
+is logged and ignored.
+
+zebra, mgmtd and staticd always run in this image (FRR forces them on); the
+profile `daemons` file adds the rest, typically `ospfd=yes`.
+
+### Probes
+
+The probe server ([probes.py](src/garuda_frr/probes.py),
+[liveness.py](src/garuda_frr/liveness.py)) calls vtysh directly on each
+request. All of one request's vtysh calls share one 8 s deadline
+(`liveness.REQUEST_SECONDS`), under the template's `timeoutSeconds: 10`. A
+request runs them one after another; each gets the time left and is killed
+and reaped when it runs out, so a request has at most one vtysh at a time.
+The server has 2 threads: overlapping `/readyz` and `/livez` requests run at
+most 2 vtysh at once, and a further request waits for a thread. The answer is
+`{"ok": ..., "reason": ...}`, the reason naming the failing check, for example
+`staticd: no answer`, `ospfd: vtysh timeout`, `missing: 10.0.24.0/24`; a
+failing check is also logged, since the kubelet event omits the body.
+
+The daemon check is `vtysh -d <d> -c 'show version'` for every daemon enabled
+at startup: a refused connection, a missing socket, a non-zero exit or a
+timeout fails it. Both endpoints read the phase before and again after their
+checks: a request in flight when the end becomes known answers 503 with the
+phase (`ending`), whatever its checks found.
+
+- **`/readyz`** is 200 only when startup ended, the container is not ending
+  (no loss, stop or watchfrr exit seen) and the daemon check passes; 503
+  otherwise. The SIGUSR1 and SIGTERM handlers drop it at once; a watchfrr
+  exit, or a sentinel written without a signal, within the 0.2 s supervision
+  poll.
+- **`/livez`** is 200 during startup (the 120 s startup timer owns it) and
+  503 once the container is ending. After startup it is 503 when the daemon
+  check fails, or when the comparison of what ospfd selected
+  (`show ip ospf route json`) with what zebra selected and installed
+  (`show ip route json`) finds a missing prefix, times out or errors.
+  Every ospfd network and external destination counts (`N`, `N IA`, `N E1`,
+  `N E2`, ...); router entries are keyed by a bare router id and do not. A
+  prefix zebra holds through another protocol (connected, kernel) covers it.
+  Neighbors, adjacency and route counts never count, so an isolated node
+  stays live.
+
+There is no persistence in the sidecar: the kubelet provides it. Both probes
+in the template use period 20 s, timeout 10 s and 3 failures, so 3
+consecutive failed probes (about 60 s) restart the container or drop
+readiness. Owner decision 2026-12-25, a contract change against #26: probes
+call vtysh, and "5 min unanswered" became "3 consecutive failed probes,
+period 20 s, timeout 10 s". The incident's `/readyz` failures came from the
+kubelet's default 1 s timeout, not from vtysh. Neither endpoint proves that
+the transit watcher is healthy.
 
 ## Alias announcements
 
@@ -109,50 +200,8 @@ other addresses.
 [vty_bridge.py](src/garuda_frr/vty_bridge.py) binds the command bridge to
 `127.0.0.1:7890` by default. `POST /vtysh` runs FRR commands; keep it within
 the pod network namespace. `GET /health` only checks that the bridge serves
-requests.
-
-The separate `0.0.0.0:9179` server answers the kubelet's readiness and
-liveness probes from one cached verdict. A background thread in
-[liveness.py](src/garuda_frr/liveness.py) compares ospfd with zebra every 15 s
-from its start, and additionally polls `show watchfrr` every 2 s until startup
-is complete (that poll never runs the comparison, so "3 checks in a row" keeps
-meaning at least 30 s); probe requests only read that verdict and never run
-vtysh, so a loaded node cannot make them fail on the kubelet's timeout.
-
-| Endpoint | 200 | 503 | Probe |
-|---|---|---|---|
-| `/readyz` | FRR started and the config was applied (one vtysh answer) | no vtysh answer yet | readiness |
-| `/livez` | no evidence that the local control plane is broken | see below | liveness |
-
-Liveness fails only on positive evidence, never on network state: zero
-neighbors, adjacency states, route counts and specific prefixes are out of
-scope, so an isolated node stays live. Before the first vtysh answer it is OK
-unless the hang clock runs out; startup is readiness's job. It fails on:
-
-- **ospfd/zebra disagreement**: an ospfd-selected prefix (network and external
-  routes) that zebra does not hold as selected and installed, unless zebra
-  holds that prefix through another protocol (connected or kernel, e.g. the
-  OSPF network on the attached subnet). Only the same non-empty set in 3
-  consecutive checks (about 30 s) fails; a changed set or a check without an
-  answer restarts the count.
-- **startup never completed**: `garuda-all-up` has not appeared within 5
-  minutes of the checker's start, i.e. watchfrr never saw every daemon Up at
-  once with no restart in progress (a daemon with a broken config, or one
-  that keeps dying). Until then a slow start is not a liveness failure, and
-  the restart hook restarts in place. The deadline is applied when the probe
-  asks, from the checker's start time carried in the verdict, so a checker
-  that published green just before it and then stalled still fails at it.
-- **vtysh hang**: no successful check for 5 minutes, counted from the checker's
-  start (so FRR that never answers is not live either). A single slow,
-  timed-out or crashing check is unknown and never fails on its own; the
-  checker thread survives any exception anywhere in its loop and logs it with
-  its traceback.
-- **stale verdict**: the published snapshot is older than 5 minutes at request
-  time, whatever stopped the checker (blocked, dead) — a green verdict cannot
-  outlive its checker by more than the hang window.
-
-Verdict changes are logged once (`livez: FAIL (<reason>)`). Neither endpoint
-proves that the transit watcher is healthy.
+requests. The kubelet probes on `0.0.0.0:9179` are a separate server in the
+entrypoint process (see [Probes](#probes)).
 
 ## Transit routing
 
@@ -182,18 +231,19 @@ behavior, not a fail-closed guarantee.
 ## Privileges
 
 The [library container template](../charts/frr-sidecar/templates/_container.tpl)
-drops all capabilities and adds `NET_ADMIN`, `NET_RAW` and `SYS_ADMIN`.
+drops all capabilities and adds `NET_ADMIN`, `NET_RAW` and `SYS_ADMIN`;
+garuda's admission policy (`map-inject-fabric.yaml`) adds `NET_BIND_SERVICE`,
+`SETUID`, `SETGID`, `CHOWN` and `DAC_OVERRIDE`. Neither grants `CAP_KILL`.
 `NET_ADMIN` supports route/rule changes and `NET_RAW` supports OSPF sockets.
 The template records FRR startup capability checks as the reason for retaining
 `SYS_ADMIN`. The watcher does not perform IPVS or netfilter operations; it is
 not evidence that `SYS_ADMIN` is needed. Validate any capability reduction
 against the selected FRR image before changing the runtime policy.
 
-The template's liveness probe is `timeoutSeconds: 5`, `failureThreshold: 6`,
-`periodSeconds: 10`, `initialDelaySeconds: 30` (60 s to restart after the
-first failure). The previous `2 × 3` killed the sidecar on a CPU-starved node
-where even the cached HTTP answer was slow. Garuda's admission policy
-(`map-inject-fabric.yaml`, garuda MR !283) injects the container in
-production and carries the same values.
+The template's probes are in [Probes](#probes). In production garuda's
+admission policy (`map-inject-fabric.yaml`) injects the container; on garuda
+main it sets the readiness probe only. The `/livez` probe comes with
+garuda!283, which is not merged: until then an injected container has no
+liveness probe.
 
 See [unit tests](../tests/pyunit/README.md) for local verification.

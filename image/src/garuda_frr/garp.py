@@ -86,7 +86,7 @@ def addresses_on_iface(iface: str) -> set[str]:
 
 
 def send_gratuitous_arp(
-    iface: str, address: str, run: Callable[..., subprocess.CompletedProcess] = subprocess.run
+    iface: str, address: str, run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
 ) -> bool:
     """Announce ``address`` on ``iface`` with BusyBox arping; True when it exited 0.
 
@@ -121,7 +121,7 @@ def send_gratuitous_arp(
 def announce_addresses(
     pairs: list[tuple[str, str]],
     *,
-    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
